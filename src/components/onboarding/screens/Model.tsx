@@ -1,3 +1,4 @@
+import shengxieCatalog from "../../../../src-tauri/src/catalog/shengxie.json";
 import React, { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "../../ui/Button";
@@ -511,6 +512,15 @@ export const Model: React.FC<ModelProps> = ({
     t("onboarding.model.hint")
   );
 
+  const entry = shengxieCatalog.models.find((item) => item.id === selected.id);
+  const disclosure = entry && (
+    <aside className="flex-none space-y-1 text-start text-xs text-ink-2">
+      <p>{t("onboarding.model.license", entry.attribution)}</p>
+      <p>{t("onboarding.model.credit", entry.attribution)}</p>
+      {entry.gpuRecommended && <p>{t("onboarding.model.gpuRecommended")}</p>}
+    </aside>
+  );
+
   const title = <span data-vt="mf-title">{t("onboarding.model.title")}</span>;
   const sub = <span data-vt="mf-sub">{t("onboarding.model.subtitle")}</span>;
 
@@ -543,6 +553,7 @@ export const Model: React.FC<ModelProps> = ({
           align="stretch"
           header={<ScreenHeader title={title} sub={sub} />}
         >
+          {disclosure}
           <div
             role="radiogroup"
             aria-label={t("onboarding.model.label")}
@@ -620,6 +631,7 @@ export const Model: React.FC<ModelProps> = ({
         align="stretch"
         header={<ScreenHeader title={title} sub={sub} />}
       >
+        {disclosure}
         <ModelTable
           grading={grading}
           filters={filters}

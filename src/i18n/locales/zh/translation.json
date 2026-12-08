@@ -143,6 +143,9 @@
         "accurate": "错误最少，但更慢"
       },
       "model": "模型",
+      "license": "许可：{{license}}",
+      "credit": "署名：{{credit}}",
+      "gpuRecommended": "建议有显卡（Vulkan）",
       "showAll": "显示全部 {{count}} 个模型",
       "download": "下载（{{size}}）",
       "downloadInstead": "改为下载（{{size}}）",

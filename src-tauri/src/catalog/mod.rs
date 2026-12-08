@@ -607,6 +607,15 @@ mod tests {
     }
 
     #[test]
+    fn bundled_models_have_license_and_credit() {
+        for entry in &OVERLAY.models {
+            let data = entry.attribution.as_ref().expect("model needs attribution");
+            assert!(!data.license.trim().is_empty());
+            assert!(!data.credit.trim().is_empty());
+        }
+    }
+
+    #[test]
     fn adding_model_needs_only_overlay() {
         #[derive(Deserialize)]
         struct Extra {

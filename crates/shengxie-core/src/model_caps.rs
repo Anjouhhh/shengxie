@@ -30,6 +30,16 @@ pub struct OverlayEntry {
     /// Optional language plan written by T1 (e.g. `"fixed:zh"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language_plan: Option<String>,
+    /// License and credits shown before downloading the artifact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<ModelAttribution>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelAttribution {
+    pub license: String,
+    pub credit: String,
 }
 
 /// The overlay file: allowlist, order and the recommended slot.
@@ -274,6 +284,7 @@ mod tests {
             vocabulary: false,
             hotword_verified: false,
             language_plan: None,
+            attribution: None,
         }
     }
 

@@ -143,6 +143,9 @@
         "accurate": "Fewest mistakes, but slower"
       },
       "model": "Model",
+      "license": "License: {{license}}",
+      "credit": "Credits: {{credit}}",
+      "gpuRecommended": "GPU recommended (Vulkan)",
       "showAll": "Show all {{count}} models",
       "download": "Download {{size}}",
       "downloadInstead": "Download {{size}} instead",
