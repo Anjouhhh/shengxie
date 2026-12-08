@@ -1,0 +1,50 @@
+name: E1 hotkey experiment
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/e1-hotkey.yml'
+      - 'qa/windows/experiments/e1-hotkey/**'
+
+permissions:
+  contents: read
+
+jobs:
+  right-alt-probe:
+    if: github.head_ref == 't2-e1-hosted' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: qa/windows/experiments/e1-hotkey/probe
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and measure injected right Alt (hosted VM only)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $log = 'e1-a-hosted.log'
+          @(
+            "mode=hosted-simulation repository_sha=$(git rev-parse HEAD)"
+            "runner_os=$env:RUNNER_OS image=$env:ImageOS image_version=$env:ImageVersion"
+            "process_session=$([System.Diagnostics.Process]::GetCurrentProcess().SessionId) user_interactive=$([Environment]::UserInteractive)"
+          ) | Tee-Object -FilePath $log
+          rustc --version --verbose 2>&1 | Tee-Object -FilePath $log -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked 2>&1 | Tee-Object -FilePath $log -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./target/debug/shengxie-e1-probe.exe --inject-right-alt 2>&1 | Tee-Object -FilePath $log -Append
+          $probeExit = $LASTEXITCODE
+          "probe_exit=$probeExit" | Tee-Object -FilePath $log -Append
+          exit $probeExit
+      - name: Save raw observation even if no edge was received
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e1-a-hosted
+          path: qa/windows/experiments/e1-hotkey/probe/e1-a-hosted.log
+          if-no-files-found: warn
