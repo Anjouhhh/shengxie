@@ -5,15 +5,28 @@ on:
     branches: [main]
     paths:
       - "src-tauri/**"
+      - "crates/shengxie-core/**"
+      - ".github/workflows/test.yml"
   pull_request:
     paths:
       - "src-tauri/**"
+      - "crates/shengxie-core/**"
+      - ".github/workflows/test.yml"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
+  shengxie-core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Test pure Rust policies
+        working-directory: crates/shengxie-core
+        run: cargo test --locked
+
   rust-tests:
     runs-on: ubuntu-24.04
     # A stalled apt mirror once held this job for 50+ minutes with no output
