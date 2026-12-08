@@ -62,5 +62,18 @@ export const useModelCatalog = (languages: string[]) => {
   const catalogFor = (infoId: string): CatalogModel | undefined =>
     offered.find((m) => infoByRepo.get(m.repository)?.id === infoId);
 
-  return { tier, offered, picks, groups, grading, infoFor, catalogFor };
+  // The backend marks the single recommended artifact from the product
+  // overlay. Upstream scores still power the comparison table, not preselect.
+  const recommended = offered.find((model) => infoFor(model)?.is_recommended);
+
+  return {
+    tier,
+    offered,
+    picks,
+    groups,
+    grading,
+    recommended,
+    infoFor,
+    catalogFor,
+  };
 };

@@ -97,7 +97,8 @@ export const Model: React.FC<ModelProps> = ({
     m.capabilities[CAPABILITIES[c].flag];
   const previews = (m: CatalogModel) => has(m, "preview");
   const pick = picks.find((p) => p.role === "pick") ?? picks[0];
-  const selectedId = modelId ?? downloadId ?? pick?.model.id ?? null;
+  const selectedId =
+    modelId ?? downloadId ?? models.recommended?.id ?? pick?.model.id ?? null;
   const isPick = (id: string | null) =>
     !!id && picks.some((p) => p.model.id === id);
   // A model picked from the full list stays as a fourth card unless a pick.

@@ -73,7 +73,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
     const selected = models.catalogFor(settings?.selected_model ?? "");
     const chosen =
       onDisk.find((m) => m.id === selected?.id) ??
-      onDisk.find((m) => models.picks.some((p) => p.model.id === m.id)) ??
+      onDisk.find((m) => m.id === models.recommended?.id) ??
       onDisk[0];
     store.set({ downloadId: chosen.id });
     // Decided once the model list is in.
