@@ -744,7 +744,7 @@
       "updateChecks": {
         "label": "检查更新",
         "description": "自动检查声写的新版本",
-        "lockedDescription": "已被系统配置禁用 (HANDY_DISABLE_UPDATER)"
+        "lockedDescription": "已被系统配置禁用"
       },
       "whatsNewPreview": {
         "title": "预览新功能",
@@ -988,7 +988,6 @@
     "blockedNoCulprit_other": "macOS 正在暂时阻止 {{count}} 个快捷键",
     "recorderBlockedWithCulprit": "{{name}} 可能正在阻止快捷键更改",
     "recorderBlockedNoCulprit": "macOS 正在暂时阻止快捷键更改",
-    "learnMore": "如何解决",
     "recorderBlocked": "当前无法录制快捷键——macOS 的 Secure Input 正在阻止按键事件。请先解决 Secure Input 警告。",
     "dismiss": "关闭"
   }

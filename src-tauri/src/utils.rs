@@ -304,6 +304,16 @@ pub fn env_flag_enabled(name: &str) -> bool {
     }
 }
 
+/// The Shengxie name wins when set (including an explicit false). Older
+/// launch scripts keep working when only the Handy name is set.
+pub fn env_flag_enabled_with_legacy(name: &str, legacy: &str) -> bool {
+    env_flag_enabled(if std::env::var_os(name).is_some() {
+        name
+    } else {
+        legacy
+    })
+}
+
 #[cfg(target_os = "linux")]
 static GAMESCOPE_WSI_DISABLED_BY_HANDY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
