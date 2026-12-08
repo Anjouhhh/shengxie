@@ -1,0 +1,11 @@
+[package]
+name = "shengxie-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Shengxie pure logic: model capabilities, session gate, text policy. No Tauri or C++ dependencies."
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

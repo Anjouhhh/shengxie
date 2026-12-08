@@ -1,0 +1,92 @@
+{
+  "_comment": "Copied from src-tauri/src/catalog/shengxie.json (overlay) and catalog.json (capabilities) at T2. Test data only (S-8).",
+  "overlay": {
+    "models": [
+      {
+        "id": "SenseVoiceSmall",
+        "rank": 1,
+        "recommended": true,
+        "gpuRecommended": false,
+        "vocabulary": false,
+        "hotwordVerified": false
+      },
+      {
+        "id": "Fun-ASR-Nano-2512",
+        "rank": 2,
+        "recommended": false,
+        "gpuRecommended": false,
+        "vocabulary": true,
+        "hotwordVerified": false
+      },
+      {
+        "id": "Qwen3-ASR-0.6B",
+        "rank": 3,
+        "recommended": false,
+        "gpuRecommended": true,
+        "vocabulary": true,
+        "hotwordVerified": false
+      }
+    ]
+  },
+  "catalog": {
+    "Qwen3-ASR-0.6B": {
+      "maxAudioSeconds": 5218.56,
+      "longFormStrategy": "hard-cap",
+      "languageDetection": true,
+      "languages": [
+        "zh",
+        "en",
+        "yue",
+        "ar",
+        "de",
+        "fr",
+        "es",
+        "pt",
+        "id",
+        "it",
+        "ko",
+        "ru",
+        "th",
+        "vi",
+        "ja",
+        "tr",
+        "hi",
+        "ms",
+        "nl",
+        "sv",
+        "da",
+        "fi",
+        "pl",
+        "cs",
+        "fil",
+        "fa",
+        "el",
+        "ro",
+        "hu",
+        "mk"
+      ]
+    },
+    "Fun-ASR-Nano-2512": {
+      "maxAudioSeconds": 19514.88,
+      "longFormStrategy": "hard-cap",
+      "languageDetection": false,
+      "languages": [
+        "zh",
+        "en",
+        "ja"
+      ]
+    },
+    "SenseVoiceSmall": {
+      "maxAudioSeconds": 30,
+      "longFormStrategy": "soft-window",
+      "languageDetection": true,
+      "languages": [
+        "zh",
+        "yue",
+        "en",
+        "ja",
+        "ko"
+      ]
+    }
+  }
+}
