@@ -64,4 +64,10 @@ pub struct CliArgs {
     /// Emit --transcribe-file results as JSON.
     #[arg(long)]
     pub json: bool,
+
+    /// Create the main window, confirm the webview (WebView2 controller on
+    /// Windows) is ready, hide it and exit with code 0. Runs as its own
+    /// instance (bypasses single-instance) and starts no tray, mic or hotkeys.
+    #[arg(long)]
+    pub self_test_window: bool,
 }

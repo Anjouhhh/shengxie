@@ -1,0 +1,6 @@
+# Pinned for reproducible builds (Shengxie plan T0). Bump deliberately, in its
+# own PR, and update docs/shengxie/ENV.md with the CI run that proves it.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
