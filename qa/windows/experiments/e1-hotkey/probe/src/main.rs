@@ -29,7 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // 0.3.5 spawns the hook thread without a readiness acknowledgement.
         // This is an experiment-only settling delay, not a readiness check.
         thread::sleep(Duration::from_millis(500));
-        for key_up in [false, true] {
+        let send_right_alt = |key_up: bool| -> u32 {
             let flags = if key_up {
                 KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP
             } else {
@@ -45,17 +45,66 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     },
                 },
             };
-            let accepted = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
+            unsafe { SendInput(&[input], size_of::<INPUT>() as i32) }
+        };
+
+        // If key-down is accepted, this guard sends key-up on any early exit
+        // or unwind (for example a panic while printing) so the probe does not
+        // leave right Alt logically held. It does not cover the process being
+        // killed (Ctrl+C, console close) between the two injections.
+        struct HeldRightAlt<F: Fn(bool) -> u32> {
+            send: F,
+            armed: bool,
+        }
+        impl<F: Fn(bool) -> u32> Drop for HeldRightAlt<F> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let accepted = (self.send)(true);
+                    let error = std::io::Error::last_os_error();
+                    eprintln!(
+                        "cleanup SendInput key_up=true accepted={accepted} last_error={error}"
+                    );
+                    if accepted != 1 {
+                        eprintln!("WARNING: right Alt may still be logically held; press and release right Alt once before continuing.");
+                    }
+                }
+            }
+        }
+
+        let down = send_right_alt(false);
+        let down_error = std::io::Error::last_os_error();
+        if down != 1 {
+            // No key-down was accepted, so there is nothing to release.
             println!(
-                "{}us SendInput key_up={key_up} accepted={accepted}",
+                "{}us SendInput key_up=false accepted={down}",
                 started.elapsed().as_micros()
             );
-            if accepted != 1 {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            if !key_up {
-                thread::sleep(Duration::from_millis(80));
-            }
+            return Err(format!("key-down injection failed ({down_error})").into());
+        }
+        let mut held = HeldRightAlt {
+            send: send_right_alt,
+            armed: true,
+        };
+        println!(
+            "{}us SendInput key_up=false accepted={down}",
+            started.elapsed().as_micros()
+        );
+        thread::sleep(Duration::from_millis(80));
+        let up = (held.send)(true);
+        let up_error = std::io::Error::last_os_error();
+        println!(
+            "{}us SendInput key_up=true accepted={up}",
+            started.elapsed().as_micros()
+        );
+        if up == 1 {
+            held.armed = false;
+        } else {
+            // Leave the guard armed: dropping it retries key-up once and logs it.
+            drop(held);
+            return Err(format!(
+                "key-up injection failed ({up_error}); cleanup attempted, see stderr"
+            )
+            .into());
         }
     } else {
         println!("Ready: press and release right Alt once within 15 seconds.");
