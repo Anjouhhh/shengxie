@@ -1202,24 +1202,25 @@ impl TranscriptionManager {
         } = batch;
         // `mark` covers every chunk, so a cancel between two stops the rest.
         // A failed chunk fails the whole transcription.
-        let (transcripts, setup) =
-            match batch_decode(ModelTraits::of(&info), settings.long_form_chunking) {
-                BatchDecode::Chunked => ChunkedDecode::decode_clip(
-                    self,
-                    mark,
-                    ChunkSetup::Ready(Box::new(setup)),
-                    audio,
-                    &active_model,
-                    settings.vad_backend,
-                )
-                .map_err(engine_error)?,
-                BatchDecode::Whole => {
-                    let transcript = self
-                        .run_batch(mark, audio, &setup.run_options, &active_model)
-                        .map_err(engine_error)?;
-                    (vec![transcript], setup)
-                }
-            };
+        let traits = ModelTraits::of(&info);
+        let (transcripts, setup) = match batch_decode(traits, settings.long_form_chunking) {
+            BatchDecode::Chunked => ChunkedDecode::decode_clip(
+                self,
+                mark,
+                ChunkSetup::Ready(Box::new(setup)),
+                audio,
+                &active_model,
+                settings.vad_backend,
+                traits,
+            )
+            .map_err(engine_error)?,
+            BatchDecode::Whole => {
+                let transcript = self
+                    .run_batch(mark, audio, &setup.run_options, &active_model)
+                    .map_err(engine_error)?;
+                (vec![transcript], setup)
+            }
+        };
         let (text, model_detected_language) = join_chunks(transcripts);
         Ok(RunOutcome {
             setup,

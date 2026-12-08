@@ -587,10 +587,7 @@ impl ShortcutAction for TranscribeAction {
         // Before the model loads, whether it keeps its accuracy on long audio
         // is unknown, so assume not: the worker decides again with the loaded
         // model, and a wrong guess costs only an idle worker.
-        let expected_model = ModelTraits {
-            streaming: model_supports_streaming,
-            long_form: false,
-        };
+        let expected_model = ModelTraits::with_limit(model_supports_streaming, false, 0);
         if live_decode(expected_model, settings.long_form_chunking) != LiveDecode::None {
             tm.start_stream();
         }

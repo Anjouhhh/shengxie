@@ -56,12 +56,18 @@ impl TranscriptionManager {
             settings,
             active_model,
             setup,
+            info,
             ..
         } = self.batch_context(&audio)?;
 
         let backend = settings.vad_backend;
         let app_handle = self.app_handle.clone();
-        let mut chunker = Chunker::new(Box::new(move || create_detector(backend, &app_handle)));
+        let traits = super::policy::ModelTraits::of(&info);
+        let mut chunker = Chunker::new(
+            Box::new(move || create_detector(backend, &app_handle)),
+            traits.max_chunk_samples,
+            traits.target_chunk_samples,
+        );
         let mut pieces = audio.chunks(FEED_SAMPLES);
 
         let mut transcripts: Vec<Transcript> = Vec::new();

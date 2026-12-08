@@ -11,14 +11,29 @@ pub struct ModelTraits {
     /// Keeps its accuracy on audio longer than its native window in one run
     /// (whisper today).
     pub long_form: bool,
+    pub max_chunk_samples: usize,
+    pub target_chunk_samples: usize,
 }
 
 impl ModelTraits {
     /// The loaded model's own traits: the authority once a model is loaded.
     pub fn of(info: &LoadedInfo) -> Self {
+        Self::with_limit(
+            info.capabilities.supports_streaming,
+            info.supports_long_form,
+            info.capabilities.max_audio_ms,
+        )
+    }
+
+    pub fn with_limit(streaming: bool, long_form: bool, max_audio_ms: i64) -> Self {
+        let rate = crate::audio_toolkit::constants::WHISPER_SAMPLE_RATE as usize;
+        let (max_chunk_samples, target_chunk_samples) =
+            shengxie_core::model_caps::chunk_limits_samples(max_audio_ms, rate);
         Self {
-            streaming: info.capabilities.supports_streaming,
-            long_form: info.supports_long_form,
+            streaming,
+            long_form,
+            max_chunk_samples,
+            target_chunk_samples,
         }
     }
 }

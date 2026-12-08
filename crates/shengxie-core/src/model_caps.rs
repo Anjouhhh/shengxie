@@ -174,29 +174,41 @@ impl ModelCaps {
 
     /// Chunk ceiling in ms: `min(40 s, max_audio_ms)`; 0 means no limit → 40 s.
     pub fn max_chunk_ms(&self) -> i64 {
-        if self.max_audio_ms <= 0 {
-            CHUNK_CEILING_MS
-        } else {
-            self.max_audio_ms.min(CHUNK_CEILING_MS)
-        }
+        chunk_limits_ms(self.max_audio_ms).0
     }
 
-    /// Target cut point: `min(30 s, ceiling − 5 s)` with a positive fallback
-    /// for tiny reported limits. The fallback must not exceed the ceiling.
+    /// Preferred cut point, leaving headroom under the hard ceiling.
     pub fn target_chunk_ms(&self) -> i64 {
-        CHUNK_TARGET_MS
-            .min(self.max_chunk_ms() - CHUNK_HEADROOM_MS)
-            .max(1_000)
-            .min(self.max_chunk_ms())
+        chunk_limits_ms(self.max_audio_ms).1
     }
 
     pub fn max_chunk_samples(&self, rate: usize) -> usize {
-        ms_to_samples(self.max_chunk_ms(), rate)
+        chunk_limits_samples(self.max_audio_ms, rate).0
     }
 
     pub fn target_chunk_samples(&self, rate: usize) -> usize {
-        ms_to_samples(self.target_chunk_ms(), rate)
+        chunk_limits_samples(self.max_audio_ms, rate).1
     }
+}
+
+fn chunk_limits_ms(max_audio_ms: i64) -> (i64, i64) {
+    let max = if max_audio_ms <= 0 {
+        CHUNK_CEILING_MS
+    } else {
+        max_audio_ms.min(CHUNK_CEILING_MS)
+    };
+    // A tiny model limit may not leave five seconds of headroom; the
+    // fallback must still remain positive and never exceed the limit.
+    let target = CHUNK_TARGET_MS
+        .min(max - CHUNK_HEADROOM_MS)
+        .max(1_000)
+        .min(max);
+    (max, target)
+}
+
+pub fn chunk_limits_samples(max_audio_ms: i64, rate: usize) -> (usize, usize) {
+    let (max, target) = chunk_limits_ms(max_audio_ms);
+    (ms_to_samples(max, rate), ms_to_samples(target, rate))
 }
 
 fn ms_to_samples(ms: i64, rate: usize) -> usize {
