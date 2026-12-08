@@ -1,0 +1,10 @@
+{
+  "model": {
+    "id": "Fun-ASR-MLT-Nano-2512",
+    "rank": 4,
+    "recommended": false,
+    "gpuRecommended": false,
+    "vocabulary": true,
+    "hotwordVerified": false
+  }
+}

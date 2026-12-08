@@ -242,6 +242,11 @@ impl Drop for StreamWorkerGuard {
     }
 }
 
+struct CurrentModel {
+    id: String,
+    caps: Option<shengxie_core::model_caps::ModelCaps>,
+}
+
 #[derive(Clone)]
 pub struct TranscriptionManager {
     /// The transcribe-cpp engine: owns the worker process, its model, and
@@ -249,7 +254,7 @@ pub struct TranscriptionManager {
     engine: EngineSupervisor,
     model_manager: Arc<ModelManager>,
     app_handle: AppHandle,
-    current_model_id: Arc<Mutex<Option<String>>>,
+    current_model_id: Arc<Mutex<Option<CurrentModel>>>,
     last_activity: Arc<AtomicU64>,
     shutdown_signal: Arc<AtomicBool>,
     watcher_handle: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
@@ -406,7 +411,7 @@ impl TranscriptionManager {
         }
         {
             let mut current_model = self.current_model_id.lock().unwrap();
-            if current_model.as_deref() != Some(model_id) {
+            if current_model.as_ref().map(|m| m.id.as_str()) != Some(model_id) {
                 return;
             }
             *current_model = None;
@@ -661,7 +666,14 @@ impl TranscriptionManager {
         // Update the current model ID
         {
             let mut current_model = self.current_model_id.lock().unwrap();
-            *current_model = Some(model_id.to_string());
+            *current_model = Some(CurrentModel {
+                id: model_id.to_string(),
+                caps: crate::catalog::declared_caps(model_id)
+                    .cloned()
+                    .map(|caps| {
+                        caps.refine(info.capabilities.max_audio_ms, info.supports_vocabulary)
+                    }),
+            });
         }
 
         // Reset idle timer so the watcher doesn't immediately unload a just-loaded model
@@ -769,7 +781,18 @@ impl TranscriptionManager {
 
     pub fn get_current_model(&self) -> Option<String> {
         let current_model = self.current_model_id.lock().unwrap();
-        current_model.clone()
+        current_model.as_ref().map(|m| m.id.clone())
+    }
+
+    pub fn model_caps(&self, id: &str) -> Option<shengxie_core::model_caps::ModelCaps> {
+        let declared = crate::catalog::declared_caps(id)?;
+        let current = self.current_model_id.lock().unwrap();
+        current
+            .as_ref()
+            .and_then(|m| m.caps.as_ref())
+            .filter(|loaded| loaded.id == declared.id)
+            .cloned()
+            .or_else(|| Some(declared.clone()))
     }
 
     /// The compute backend the currently-loaded engine is bound to, for

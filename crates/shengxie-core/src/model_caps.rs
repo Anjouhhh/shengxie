@@ -106,6 +106,7 @@ impl Overlay {
 
 /// Where a `ModelCaps` value came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub enum CapSource {
     /// Catalog plus overlay, before the model is loaded.
     Declared,
@@ -115,6 +116,7 @@ pub enum CapSource {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct ModelCaps {
     pub id: String,
     pub rank: u32,

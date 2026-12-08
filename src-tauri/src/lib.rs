@@ -848,6 +848,7 @@ pub fn run(cli_args: CliArgs) {
             commands::complete_onboarding,
             commands::models::get_available_models,
             commands::models::get_model_info,
+            commands::models::model_caps,
             commands::models::download_model,
             commands::models::download_language_detector,
             commands::models::is_language_detector_downloaded,

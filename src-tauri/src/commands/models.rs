@@ -23,6 +23,15 @@ pub async fn get_model_info(
     Ok(model_manager.get_model_info(&model_id))
 }
 
+#[tauri::command]
+#[specta::specta]
+pub fn model_caps(
+    tm: State<'_, Arc<TranscriptionManager>>,
+    model_id: String,
+) -> Option<shengxie_core::model_caps::ModelCaps> {
+    tm.model_caps(&model_id)
+}
+
 /// Re-scan local sources (custom models dir + shared HF cache) for models added
 /// since launch
 #[tauri::command]
