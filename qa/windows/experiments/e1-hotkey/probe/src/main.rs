@@ -26,6 +26,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let id = manager.register("alt_right".parse::<Hotkey>()?)?;
     let started = Instant::now();
     if mode == "injected" {
+        // 0.3.5 spawns the hook thread without a readiness acknowledgement.
+        // This is an experiment-only settling delay, not a readiness check.
+        thread::sleep(Duration::from_millis(500));
         for key_up in [false, true] {
             let flags = if key_up {
                 KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP
