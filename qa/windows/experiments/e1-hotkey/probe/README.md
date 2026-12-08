@@ -1,17 +1,10 @@
 # E1(a): extended right Alt measurement
 
-Run on an ordinary interactive Windows desktop. Close Shengxie and Handy,
-focus a blank scratch window, and keep physical keys released. Do not run this
-while entering credentials or using programs with a global right-Alt binding.
-
-From this directory in PowerShell:
-
-```powershell
-cargo run --locked -- --inject-right-alt 2>&1 | Tee-Object -FilePath e1-a.log
-```
-
-Record Windows version, whether the host is a CI runner/VM/reference PC, and
-whether the test failed or observed exactly `Pressed` then `Released`. Keep
-the original log. The printed timestamps are from when this process submits
-or reads events, not timestamps from the hook or WTS. This test only records
-injected input, never physical edges, desktop transitions, or stream closure.
+See [interactive operator instructions](../INTERACTIVE.md). The dedicated
+`windows-latest` job uses `--inject-right-alt` and records the return from
+`SendInput` and the manager events it receives within a bounded interval.
+The interactive wrapper also supports `--observe-right-alt`, asking the
+operator to press and release right Alt once. Neither mode attributes the
+manager edges to a specific hook or synthesized source. Event timestamps
+refer to when the process reads the channel, not when Windows delivered a
+hook or WTS event. No microphone or desktop transition is exercised here.

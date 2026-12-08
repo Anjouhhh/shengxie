@@ -6,15 +6,16 @@ keyboard layout, power model (`powercfg /a`), and local vs remote session.
 Do not change UAC settings, disable protection, or run on the user's machine
 without Chief arranging the session.
 
-For the current E1(a) probe, close Shengxie and Handy and focus the blank file.
-From the repository root in ordinary, non-elevated PowerShell:
+For the current E1(a) probe, close Shengxie and Handy and open a blank scratch window.
+From the repository root in non-elevated PowerShell 7 (`pwsh`):
 
 ```powershell
 ./qa/windows/experiments/e1-hotkey/record-right-alt.ps1 -Mode Injected
-./qa/windows/experiments/e1-hotkey/record-right-alt.ps1 -Mode Physical
+./qa/windows/experiments/e1-hotkey/record-right-alt.ps1 -Mode Operator
 ```
 
-Only the `Physical` run asks you to press and release the right Alt key once.
+After the script prompts, focus the blank window.
+Only the `Operator` run asks you to press and release the right Alt key once.
 Logs print manager events for the registered binding, not typed text.
 The timing is consumer timing, not proof of which producer fired first.
 

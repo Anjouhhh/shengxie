@@ -70,7 +70,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 observed.push(event.state);
             }
         }
-        if observed.len() >= 2 {
+        if mode == "operator" && observed.len() >= 2 {
             break;
         }
         thread::sleep(Duration::from_millis(5));
@@ -79,6 +79,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if observed != [HotkeyState::Pressed, HotkeyState::Released] {
         return Err(format!("Expected exactly Pressed then Released, got {observed:?}").into());
     }
-    println!("E1(a): manager observed right Alt down/up in {mode} mode. No provenance, notification-order or microphone evidence.");
+    println!("E1(a): manager reported Pressed then Released in {mode} mode. Producer provenance not established; no notification-order or microphone evidence.");
     Ok(())
 }
