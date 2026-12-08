@@ -538,6 +538,14 @@ mod tests {
     }
 
     fn scripted(fail_on: Option<usize>) -> (Chunker, Counts) {
+        scripted_with_limits(fail_on, MAX_CHUNK_SAMPLES, TARGET_CHUNK_SAMPLES)
+    }
+
+    fn scripted_with_limits(
+        fail_on: Option<usize>,
+        max: usize,
+        target: usize,
+    ) -> (Chunker, Counts) {
         let counts = Counts::default();
         let make = {
             let counts = counts.clone();
@@ -551,10 +559,7 @@ mod tests {
                 Ok(Box::new(scorer) as Box<dyn SpeechScorer>)
             }
         };
-        (
-            Chunker::new(Box::new(make), MAX_CHUNK_SAMPLES, TARGET_CHUNK_SAMPLES),
-            counts,
-        )
+        (Chunker::new(Box::new(make), max, target), counts)
     }
 
     fn chunker() -> (Chunker, Counts) {
@@ -648,16 +653,36 @@ mod tests {
     }
     #[test]
     fn caps_chunk_limit() {
-        let (mut chunker, _) = chunker();
         let (max, target) = shengxie_core::model_caps::chunk_limits_samples(30_000, RATE);
         assert_eq!((max, target), (30 * RATE, 25 * RATE));
-        chunker.max = max;
-        chunker.target = target;
+        let (mut chunker, _) = scripted_with_limits(None, max, target);
         let pcm = vec![1.0; 35 * RATE];
         let mut chunks = chunker.push(pcm.clone());
         chunks.extend(chunker.finish());
         assert!(chunks.len() > 1);
         assert!(chunks.iter().all(|chunk| chunk.len() <= max));
         assert_eq!(chunks.concat(), pcm);
+    }
+
+    #[test]
+    fn capped_live_cut_matches_one_shot_and_preserves_samples() {
+        let (max, target) = shengxie_core::model_caps::chunk_limits_samples(30_000, RATE);
+        let pcm = clip(&probs_with_pauses(80.0, &[(24.0, 26.0), (49.0, 51.0)]));
+        let (mut one_shot, _) = scripted_with_limits(None, max, target);
+        let mut offline = one_shot.push(pcm.as_slice());
+        offline.extend(one_shot.finish());
+        let (mut streaming, _) = scripted_with_limits(None, max, target);
+        let mut live = Vec::new();
+        for piece in pcm.chunks(3 * FRAME + 7) {
+            live.extend(streaming.push(piece));
+        }
+        assert_eq!(live.len(), 2, "both cuts arrive before finish");
+        assert!(live
+            .iter()
+            .all(|chunk| chunk.len().abs_diff(target) < FRAME));
+        live.extend(streaming.finish());
+        assert_eq!(lengths(&live), lengths(&offline));
+        assert!(live.iter().all(|chunk| chunk.len() <= max));
+        assert_eq!(live.concat(), pcm);
     }
 }
