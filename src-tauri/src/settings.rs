@@ -224,6 +224,8 @@ pub enum RecordingRetentionPeriod {
     Never,
     PreserveLimit,
     Days3,
+    #[serde(rename = "days7")]
+    Days7,
     Weeks2,
     Months3,
 }
@@ -605,7 +607,7 @@ fn default_autostart_enabled() -> bool {
 }
 
 fn default_update_checks_enabled() -> bool {
-    true
+    false
 }
 
 fn default_show_whats_new_on_update() -> bool {
@@ -648,16 +650,11 @@ fn default_language_detection_window_secs() -> u32 {
 }
 
 fn default_filler_word_removal_enabled() -> bool {
-    true
+    false
 }
 
 fn default_chinese_script() -> ChineseScript {
-    crate::system_languages::suggested_chinese_script(
-        crate::system_languages::system_languages()
-            .iter()
-            .map(String::as_str),
-    )
-    .unwrap_or_default()
+    ChineseScript::Simplified
 }
 
 fn default_debug_mode() -> bool {
@@ -665,7 +662,7 @@ fn default_debug_mode() -> bool {
 }
 
 fn default_log_level() -> LogLevel {
-    LogLevel::Debug
+    LogLevel::Info
 }
 
 fn default_word_correction_threshold() -> f64 {
@@ -695,7 +692,7 @@ fn default_history_limit() -> usize {
 }
 
 fn default_recording_retention_period() -> RecordingRetentionPeriod {
-    RecordingRetentionPeriod::PreserveLimit
+    RecordingRetentionPeriod::Days7
 }
 
 fn default_audio_feedback_volume() -> f32 {
@@ -715,9 +712,7 @@ fn default_post_process_enabled() -> bool {
 }
 
 fn default_app_language() -> String {
-    tauri_plugin_os::locale()
-        .map(|l| l.replace('_', "-"))
-        .unwrap_or_else(|| "en".to_string())
+    "zh".to_string()
 }
 
 fn default_show_tray_icon() -> bool {
@@ -957,14 +952,8 @@ fn ensure_post_process_defaults(settings: &mut AppSettings) -> bool {
 pub const SETTINGS_STORE_PATH: &str = "settings_store.json";
 
 pub fn get_default_settings() -> AppSettings {
-    #[cfg(target_os = "windows")]
-    let default_shortcut = "ctrl+space";
-    #[cfg(target_os = "macos")]
-    let default_shortcut = "option+space";
-    #[cfg(target_os = "linux")]
-    let default_shortcut = "ctrl+alt+space";
-    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-    let default_shortcut = "alt+space";
+    let default_shortcut = "alt_right";
+    let default_post_process_shortcut = "ctrl+shift+space";
 
     let mut bindings = HashMap::new();
     bindings.insert(
@@ -977,14 +966,6 @@ pub fn get_default_settings() -> AppSettings {
             current_binding: default_shortcut.to_string(),
         },
     );
-    #[cfg(target_os = "windows")]
-    let default_post_process_shortcut = "ctrl+shift+space";
-    #[cfg(target_os = "macos")]
-    let default_post_process_shortcut = "option+shift+space";
-    #[cfg(target_os = "linux")]
-    let default_post_process_shortcut = "ctrl+alt+shift+space";
-    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-    let default_post_process_shortcut = "alt+shift+space";
 
     bindings.insert(
         "transcribe_with_post_process".to_string(),
@@ -1011,7 +992,7 @@ pub fn get_default_settings() -> AppSettings {
     AppSettings {
         settings_schema_version: default_settings_schema_version(),
         bindings,
-        shortcut_activation: ShortcutActivation::default(),
+        shortcut_activation: ShortcutActivation::PushToTalk,
         hold_threshold_ms: default_hold_threshold_ms(),
         audio_feedback: false,
         audio_feedback_volume: default_audio_feedback_volume(),
@@ -1024,7 +1005,7 @@ pub fn get_default_settings() -> AppSettings {
         selected_model: "".to_string(),
         onboarding_completed: false,
         always_on_microphone: false,
-        spoken_languages: Vec::new(),
+        spoken_languages: vec!["zh".to_string(), "en".to_string()],
         selected_microphone: None,
         selected_channel: None,
         clamshell_microphone: None,
@@ -1061,7 +1042,7 @@ pub fn get_default_settings() -> AppSettings {
         show_tray_icon: default_show_tray_icon(),
         paste_delay_ms: default_paste_delay_ms(),
         paste_delay_after_ms: default_paste_delay_after_ms(),
-        reliable_paste: false,
+        reliable_paste: true,
         typing_tool: default_typing_tool(),
         external_script_path: None,
         filler_word_removal_enabled: default_filler_word_removal_enabled(),
@@ -1554,7 +1535,7 @@ mod tests {
         );
         assert_eq!(settings.hold_threshold_ms, default_hold_threshold_ms());
         assert!(!settings.audio_feedback);
-        assert!(settings.filler_word_removal_enabled);
+        assert!(!settings.filler_word_removal_enabled);
         // Bindings default to empty; the load path merges the real defaults in.
         assert!(settings.bindings.is_empty());
     }
@@ -1738,18 +1719,36 @@ mod tests {
         assert_eq!(salvaged.custom_words, vec!["handy".to_string()]);
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn default_shortcuts_do_not_conflict_with_ibus_input_method_switch() {
-        let defaults = get_default_settings();
+    fn shengxie_defaults() {
+        let settings = get_default_settings();
+        assert_eq!(settings.bindings["transcribe"].current_binding, "alt_right");
+        assert_eq!(settings.bindings["cancel"].current_binding, "escape");
+        assert_eq!(settings.shortcut_activation, ShortcutActivation::PushToTalk);
+        assert!(!settings.debug_mode);
+        assert!(!settings.update_checks_enabled);
+        assert_eq!(settings.log_level, LogLevel::Info);
+        assert_eq!(settings.chinese_script, ChineseScript::Simplified);
+        assert_eq!(settings.app_language, "zh");
+        assert!(settings.reliable_paste);
+        assert_eq!(settings.clipboard_handling, ClipboardHandling::DontModify);
         assert_eq!(
-            defaults.bindings["transcribe"].current_binding,
-            "ctrl+alt+space"
+            settings.recording_retention_period,
+            RecordingRetentionPeriod::Days7
         );
+        assert!(!settings.filler_word_removal_enabled);
+        assert!(settings.long_form_chunking);
+        assert!(settings.selected_model.is_empty());
+        assert!(!settings.onboarding_completed);
+        assert_eq!(settings.model_unload_timeout, ModelUnloadTimeout::Min5);
+        assert_eq!(settings.selected_language, "auto");
+        assert_eq!(settings.spoken_languages, ["zh", "en"]);
         assert_eq!(
-            defaults.bindings["transcribe_with_post_process"].current_binding,
-            "ctrl+alt+shift+space",
+            settings.language_detection,
+            LanguageDetectionMode::WhenNeeded
         );
+        assert!(!settings.always_on_microphone);
+        assert!(!settings.lazy_stream_close);
     }
 
     #[test]
