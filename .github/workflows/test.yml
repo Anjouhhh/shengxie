@@ -6,11 +6,13 @@ on:
     paths:
       - "src-tauri/**"
       - "crates/shengxie-core/**"
+      - "src/**"
       - ".github/workflows/test.yml"
   pull_request:
     paths:
       - "src-tauri/**"
       - "crates/shengxie-core/**"
+      - "src/**"
       - ".github/workflows/test.yml"
 
 concurrency:
@@ -23,6 +25,21 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
+      - name: Check model ID literals and app-side hotkey state
+        shell: bash
+        run: |
+          no_matches() {
+            local result=0
+            rg "$@" || result=$?
+            if [[ "$result" != 1 ]]; then
+              echo "Expected no matches (rg returned $result): $*" >&2
+              return 1
+            fi
+          }
+          no_matches -n '"(SenseVoiceSmall|Fun-ASR-Nano-2512|Qwen3-ASR-0\.6B)"' src-tauri/src crates src \
+            --glob '!**/catalog/*.json' --glob '!**/tests/fixtures/*.json'
+          no_matches -n 'GetAsyncKeyState' src-tauri/src crates
+
       - name: Test pure Rust policies
         working-directory: crates/shengxie-core
         run: cargo test --locked
