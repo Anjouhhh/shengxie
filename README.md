@@ -1,3 +1,34 @@
+# 声写 Shengxie
+
+> **基于 [Handy](https://github.com/cjpais/Handy)（MIT）。** 声写从 Handy v0.10.3（提交 `bd77b22e`）fork 而来，保留原许可和版权行，见 `LICENSE` 与 `NOTICE`。
+>
+> **社区开源、免费。** 声写以 MIT 许可公开，不收费，没有商业版本，不加遥测。
+>
+> 声写是 Windows 11 上的本地语音输入工具，中文优先，模型可插拔，可证明离线。目前处于 V1 开发阶段，尚无发布版本。
+
+## V1 已知限制
+
+以下限制写在这里，不当作缺陷追踪：
+
+- 安装包未签名，首次安装时 Windows SmartScreen 会警告。
+- 无法向以管理员身份（提权）运行的窗口插入文字。
+- 单次录音最长 2 分钟。
+- 快捷键绑定右 Alt 时，它不能再当 AltGr 使用。
+- SenseVoice 不支持热词。
+- 不能导入音频文件转写。
+- 香港口音与粤语的准确率不能按普通话推断（FLEURS 粤语 37%）。
+- 如果剪贴板方案最终采用 S-A：不能确认安全时，任何入口都不恢复旧剪贴板；应用崩溃会丢失内存中的旧剪贴板快照。
+- Chromium、Electron、Word 中，焦点只能识别到窗口和渲染区，不能区分同一窗口里的标签页或输入框。
+- 热词评测（A11）只衡量一般词汇偏置，不代表专名热词效果。
+- Qwen3-ASR-0.6B 在界面上标为「实验」，稳定性和热词只报告、不作保证。
+- 默认模型若只在准确率（A1–A3）上未达标，差距会写在这里；没有同时满足稳定性（A10）和热词（A11）的热词模型时，热词只作「实验」，也写在这里。写进已知限制不等于豁免。
+
+构建环境与固定版本见 [`docs/shengxie/ENV.md`](docs/shengxie/ENV.md)。
+
+---
+
+以下为上游 Handy 的原始说明，将在品牌替换任务中改写。
+
 # Handy
 
 [![Discord](https://img.shields.io/badge/Discord-%235865F2.svg?style=for-the-badge&logo=discord&logoColor=white)](https://discord.com/invite/WVBeWsNXK4)

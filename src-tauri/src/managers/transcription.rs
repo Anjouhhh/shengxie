@@ -13,12 +13,13 @@ use crate::language_detection::{
     IdentifyError, LanguageDecision, LanguageDetector, LanguageSource, Plan,
 };
 use crate::managers::audio::{create_smoothed_detector, AudioRecordingManager};
-use crate::managers::model::ModelManager;
+use crate::managers::model::{ModelInfo, ModelManager};
 use crate::notices::{self, Notice, NoticeCode, NoticeSource};
 use crate::overlay;
 use crate::settings::{
     get_settings, AppSettings, ChineseScript, ModelUnloadTimeout, TranscribeAcceleratorSetting,
 };
+use crate::shengxie_win::{self, CpuSpeed};
 use anyhow::Result;
 use chunked::{ChunkSetup, ChunkedDecode};
 use live::LiveSession;
@@ -575,8 +576,7 @@ impl TranscriptionManager {
             );
         };
 
-        if !model_info.is_downloaded {
-            let error_msg = "Model not downloaded";
+        if let Err(error_msg) = admit_load(&model_info, shengxie_win::cpu_check()) {
             emit_loading_failed(error_msg);
             return Err(anyhow::anyhow!(error_msg));
         }
@@ -1256,6 +1256,22 @@ struct RunOutcome {
     text: String,
     /// The language the model itself detected, if it reported one.
     model_detected_language: Option<String>,
+}
+
+/// The admission check [`TranscriptionManager::load_model_with_device`] runs
+/// on a model the registry knows, before handing it to the engine. `cpu` is
+/// the old-CPU verdict ([`shengxie_win::cpu_check`]), passed in so tests can
+/// inject a CPU without AVX2. Shengxie plan T0 (S1): such a CPU is slow, not
+/// unsupported, so the verdict never refuses a load
+/// ([`shengxie_win::model_policy`] allows loading for every verdict).
+fn admit_load(model_info: &ModelInfo, cpu: CpuSpeed) -> std::result::Result<(), &'static str> {
+    if !model_info.is_downloaded {
+        return Err("Model not downloaded");
+    }
+    if !shengxie_win::model_policy(cpu).allow_load {
+        return Err("Model loading is not allowed on this CPU");
+    }
+    Ok(())
 }
 
 /// One transcription's final text: its output language resolved, then
@@ -2479,6 +2495,44 @@ mod tests {
             assert!(!echoes_vocabulary(speech, &words), "{speech}");
         }
         assert!(!echoes_vocabulary("Handy Qwen VRAM", &[]));
+    }
+
+    /// Shengxie plan T0 (S1): with "no AVX2" injected into the CPU probe the
+    /// verdict is `Slow`, and the admission check every model load runs still
+    /// admits every downloaded catalog model. It refuses only what it always
+    /// refused (a model that isn't downloaded), so the check is live.
+    #[test]
+    fn no_avx2_cpu_still_admits_every_downloaded_model() {
+        use crate::managers::model::DiskStatus;
+
+        let cpu = shengxie_win::cpu_check_with(|| false);
+        assert_eq!(cpu, CpuSpeed::Slow);
+        let downloaded = DiskStatus {
+            is_downloaded: true,
+            is_downloading: false,
+            partial_size: 0,
+        };
+        let not_downloaded = DiskStatus {
+            is_downloaded: false,
+            is_downloading: false,
+            partial_size: 0,
+        };
+        assert!(!crate::catalog::CATALOG.is_empty());
+        for desc in crate::catalog::CATALOG.iter() {
+            let model = desc.to_model_info(&downloaded);
+            assert_eq!(
+                admit_load(&model, cpu),
+                Ok(()),
+                "{} refused on a CPU without AVX2",
+                model.id
+            );
+            assert_eq!(
+                admit_load(&desc.to_model_info(&not_downloaded), cpu),
+                Err("Model not downloaded"),
+                "{}",
+                model.id
+            );
+        }
     }
 }
 

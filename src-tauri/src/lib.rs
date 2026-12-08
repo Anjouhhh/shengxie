@@ -25,6 +25,7 @@ pub mod portable;
 mod primary_selection;
 mod secure_input;
 mod settings;
+mod shengxie_win;
 mod shortcut;
 mod signal_handle;
 mod system_languages;
@@ -462,6 +463,76 @@ mod headless_guard_tests {
     }
 }
 
+/// Seconds `--self-test-window` waits for the webview before failing (exit 3).
+const SELF_TEST_WINDOW_TIMEOUT_SECS: u64 = 60;
+
+fn exit_flushed(code: i32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    std::process::exit(code);
+}
+
+/// Fail `--self-test-window` instead of hanging CI if the webview never
+/// reports back (or window creation blocks).
+fn start_window_self_test_watchdog() {
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(
+            SELF_TEST_WINDOW_TIMEOUT_SECS,
+        ));
+        eprintln!(
+            "self-test-window: timed out after {SELF_TEST_WINDOW_TIMEOUT_SECS}s waiting for the webview"
+        );
+        exit_flushed(3);
+    });
+}
+
+#[cfg(target_os = "windows")]
+fn webview_ready(webview: &tauri::webview::PlatformWebview) -> Result<(), String> {
+    // The controller exists once build() returned; CoreWebView2() fails if
+    // the controller did not finish initializing.
+    unsafe { webview.controller().CoreWebView2() }
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn webview_ready(_webview: &tauri::webview::PlatformWebview) -> Result<(), String> {
+    Ok(())
+}
+
+/// `--self-test-window`: the main window has been built (visible on Windows,
+/// see the #2320 port). Confirm the webview is ready, hide the window through
+/// Tauri like a start-to-tray launch does, then exit 0. Exit codes: 1 webview
+/// not ready, 3 timeout, 4 hide failed.
+fn run_window_self_test(app: &AppHandle, window: &tauri::WebviewWindow) {
+    let hide_target = window.clone();
+    let exit_app = app.clone();
+    let result = window.with_webview(move |webview| {
+        if let Err(e) = webview_ready(&webview) {
+            eprintln!("self-test-window: webview not ready: {e}");
+            exit_flushed(1);
+        }
+        if let Err(e) = hide_target.hide() {
+            eprintln!("self-test-window: hide failed: {e}");
+            exit_flushed(4);
+        }
+        // Queue the exit behind the hide on the event loop.
+        let queued = exit_app.run_on_main_thread(|| {
+            println!("self-test-window: ok");
+            exit_flushed(0);
+        });
+        if let Err(e) = queued {
+            eprintln!("self-test-window: cannot queue exit: {e}");
+            exit_flushed(1);
+        }
+    });
+    if let Err(e) = result {
+        eprintln!("self-test-window: with_webview failed: {e}");
+        exit_flushed(1);
+    }
+}
+
 /// Headless one-shot transcription for the `--transcribe-file` / `--list-devices`
 /// path. Drives the same `TranscriptionManager::transcribe` the app uses; no
 /// mic, no VAD, no download. Returns a process exit code (0 ok, 1 runtime
@@ -849,6 +920,9 @@ pub fn run(cli_args: CliArgs) {
     // note below), not forward to an already-running app.
     let headless_mode =
         cli_args.transcribe_file.is_some() || cli_args.list_devices || cli_args.list_models;
+    // `--self-test-window` is not headless (it creates the main window), but it
+    // must also run as its own instance rather than forward to a running app.
+    let bypass_single_instance = headless_mode || cli_args.self_test_window;
 
     #[allow(unused_mut)]
     let mut builder = tauri::Builder::default()
@@ -912,7 +986,7 @@ pub fn run(cli_args: CliArgs) {
     // (--transcribe-file/--list-devices/--list-models) a silent no-op whenever the
     // app is already open, so skip it in headless mode and run a standalone
     // instance instead.
-    if !headless_mode {
+    if !bypass_single_instance {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             if args.iter().any(|a| a == "--toggle-transcription") {
                 signal_handle::send_transcription_input(app, "transcribe", "CLI");
@@ -938,7 +1012,6 @@ pub fn run(cli_args: CliArgs) {
     let mut app = builder
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_process::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_os::init())
         .plugin(system_languages::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -1016,6 +1089,13 @@ pub fn run(cli_args: CliArgs) {
                 return Ok(());
             }
 
+            if cli_args.self_test_window {
+                start_window_self_test_watchdog();
+            }
+
+            let mut settings = get_settings(app.handle());
+            let start_to_tray = tray::starts_hidden(&settings, &cli_args);
+
             // Create main window programmatically so we can set data_directory
             // for portable mode (redirects WebView2 cache to portable Data dir)
             let mut win_builder =
@@ -1027,17 +1107,41 @@ pub fn run(cli_args: CliArgs) {
                     .maximizable(true)
                     .visible(false);
 
+            // cjpais/Handy#2320: on some Windows systems the first WebView2
+            // controller fails ("invalid window handle") when its host window
+            // has never been shown, leaving only a tray icon. Create the main
+            // window visible (without taking focus) so the controller can
+            // initialize, then hide it through Tauri once the controller exists.
+            // Ported from the idea of community PR cjpais/Handy#2376 (head
+            // c92f9c2c, closed unmerged). Uses Tauri show()/hide() only, not
+            // Win32 ShowWindow, which would desync tao's internal VISIBLE flag.
+            #[cfg(target_os = "windows")]
+            {
+                win_builder = win_builder.visible(true).focused(false);
+            }
+
             if let Some(data_dir) = portable::data_dir() {
                 win_builder = win_builder.data_directory(data_dir.join("webview"));
             }
 
-            // Only used on macOS (to size it) and Windows (to disable WebView2
-            // browser accelerators).
-            #[cfg_attr(
-                not(any(target_os = "macos", target_os = "windows")),
-                allow(unused_variables)
-            )]
+            // `build()` returns after the webview (WebView2 controller on
+            // Windows) has been created.
             let main_window = win_builder.build()?;
+
+            if cli_args.self_test_window {
+                run_window_self_test(app.handle(), &main_window);
+                return Ok(());
+            }
+
+            // #2320 port, second half: the controller now exists; hide the
+            // window if we start to tray. The final show decision below still
+            // forces it open for permission onboarding.
+            #[cfg(target_os = "windows")]
+            if start_to_tray {
+                if let Err(error) = main_window.hide() {
+                    log::error!("Failed to hide main window at startup: {error}");
+                }
+            }
 
             // macOS draws the title bar inside the inner size; grow the window to fit it.
             #[cfg(target_os = "macos")]
@@ -1076,12 +1180,10 @@ pub fn run(cli_args: CliArgs) {
                 });
             }
 
-            let mut settings = get_settings(app.handle());
-
             // Apply the persisted appearance theme to the native title bar before
-            // the window is shown, so it matches the in-app palette without a flash
-            // of the wrong theme. See `apply_window_theme` for what this does per
-            // platform.
+            // the final show decision. On Windows the window was briefly visible
+            // during controller creation (#2320 port) and may flash the default
+            // theme. See `apply_window_theme` for what this does per platform.
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             shortcut::apply_window_theme(app.handle(), settings.theme);
 
@@ -1105,6 +1207,10 @@ pub fn run(cli_args: CliArgs) {
             app.manage(TranscriptionCoordinator::new(app_handle.clone()));
 
             initialize_core_logic(&app_handle);
+
+            // Old-CPU advisory (no AVX2): one-time notice, never blocks models.
+            #[cfg(target_os = "windows")]
+            shengxie_win::notify_if_slow_cpu(&app_handle);
 
             // Secure Input monitor (macOS): detects stuck secure input that
             // silently blocks keyed shortcuts, warns the user, and activates
@@ -1137,7 +1243,7 @@ pub fn run(cli_args: CliArgs) {
 
             // Permission onboarding always opens the window.
             let should_force_show = should_force_show_permissions_window(&app_handle);
-            if should_force_show || !tray::starts_hidden(&settings, &cli_args) {
+            if should_force_show || !start_to_tray {
                 show_main_window(&app_handle);
             }
 
