@@ -335,6 +335,7 @@
         "loading": "Loading shortcuts...",
         "none": "No shortcuts configured",
         "notFound": "Shortcut not found",
+        "imeToggleConflict": "Ctrl+Space may also toggle your Chinese input method. Choose another shortcut to avoid the conflict.",
         "pressKeys": "Press keys...",
         "bindings": {
           "transcribe": {

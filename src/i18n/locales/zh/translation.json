@@ -335,6 +335,7 @@
         "loading": "加载快捷键中...",
         "none": "未配置快捷键",
         "notFound": "未找到快捷键",
+        "imeToggleConflict": "Ctrl+Space 可能同时切换中文输入法。建议改用其他快捷键以避免冲突。",
         "pressKeys": "请按键...",
         "bindings": {
           "transcribe": {

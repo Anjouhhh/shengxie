@@ -164,6 +164,14 @@ pub struct BindingResponse {
     error: Option<String>,
 }
 
+/// Whether this binding is likely to also toggle the Windows Chinese IME.
+#[tauri::command]
+#[specta::specta]
+pub fn has_ime_binding_conflict(binding: String) -> bool {
+    cfg!(target_os = "windows")
+        && shengxie_core::binding_policy::binding_warning(&binding).is_some()
+}
+
 #[tauri::command]
 #[specta::specta]
 pub fn change_binding(
@@ -174,6 +182,9 @@ pub fn change_binding(
     // Reject empty bindings — every shortcut should have a value
     if binding.trim().is_empty() {
         return Err("Binding cannot be empty".to_string());
+    }
+    if !shengxie_core::binding_policy::binding_allowed(&binding) {
+        return Err("Shift alone cannot be used as a shortcut".to_string());
     }
 
     let mut settings = settings::get_settings(&app);

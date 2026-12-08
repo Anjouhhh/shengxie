@@ -1,5 +1,6 @@
-import React, { useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { commands } from "../../bindings";
 import { formatKeyCombination } from "../../lib/utils/keyboard";
 import { ResetButton } from "../ui/ResetButton";
 import { SettingContainer } from "../ui/SettingContainer";
@@ -35,6 +36,24 @@ export const ShortcutInput: React.FC<ShortcutInputProps> = ({
   const shortcutRef = useRef<HTMLDivElement | null>(null);
 
   const bindings = getSetting("bindings") || {};
+
+  const candidate = bindings[shortcutId]?.current_binding;
+  const [warningFor, setWarningFor] = useState<string>();
+  useEffect(() => {
+    if (!candidate) return;
+    let active = true;
+    void commands
+      .hasImeBindingConflict(candidate)
+      .then((conflict) => {
+        if (active) setWarningFor(conflict ? candidate : undefined);
+      })
+      .catch(() => {
+        if (active) setWarningFor(undefined);
+      });
+    return () => {
+      active = false;
+    };
+  }, [candidate]);
 
   usePressAway(capturing, shortcutRef, cancel);
 
@@ -105,29 +124,36 @@ export const ShortcutInput: React.FC<ShortcutInputProps> = ({
       disabled={disabled}
       layout="horizontal"
     >
-      <div className="flex items-center space-x-1">
-        {capturing ? (
-          <div
-            ref={shortcutRef}
-            className="px-2 py-1 text-sm font-semibold border border-logo-primary bg-logo-primary/20 rounded-md"
-          >
-            {partial
-              ? formatKeyCombination(partial, osType)
-              : t("settings.general.shortcut.pressKeys")}
-          </div>
-        ) : (
-          <div
-            className="px-2 py-1 text-sm font-semibold bg-wash border border-line-strong hover:bg-logo-primary/10 rounded-md cursor-pointer hover:border-logo-primary"
-            onClick={start}
-          >
-            {formatKeyCombination(binding.current_binding, osType)}
-          </div>
+      <div>
+        <div className="flex items-center space-x-1">
+          {capturing ? (
+            <div
+              ref={shortcutRef}
+              className="px-2 py-1 text-sm font-semibold border border-logo-primary bg-logo-primary/20 rounded-md"
+            >
+              {partial
+                ? formatKeyCombination(partial, osType)
+                : t("settings.general.shortcut.pressKeys")}
+            </div>
+          ) : (
+            <div
+              className="px-2 py-1 text-sm font-semibold bg-wash border border-line-strong hover:bg-logo-primary/10 rounded-md cursor-pointer hover:border-logo-primary"
+              onClick={start}
+            >
+              {formatKeyCombination(binding.current_binding, osType)}
+            </div>
+          )}
+          <ResetButton
+            ariaLabel={t("common.resetSetting", { setting: translatedName })}
+            onClick={() => resetBinding(shortcutId)}
+            disabled={isUpdating(`binding_${shortcutId}`)}
+          />
+        </div>
+        {warningFor && warningFor === candidate && (
+          <p role="status" className="mt-1 text-xs text-ink-3">
+            {t("settings.general.shortcut.imeToggleConflict")}
+          </p>
         )}
-        <ResetButton
-          ariaLabel={t("common.resetSetting", { setting: translatedName })}
-          onClick={() => resetBinding(shortcutId)}
-          disabled={isUpdating(`binding_${shortcutId}`)}
-        />
       </div>
     </SettingContainer>
   );

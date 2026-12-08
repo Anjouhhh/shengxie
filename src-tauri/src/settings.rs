@@ -1129,13 +1129,8 @@ pub fn get_settings(app: &AppHandle) -> AppSettings {
             updated = true;
         }
 
-        // Merge in any bindings added since this store was written.
-        for (key, value) in get_default_settings().bindings {
-            if let std::collections::hash_map::Entry::Vacant(entry) = settings.bindings.entry(key) {
-                debug!("Adding missing binding: {}", entry.key());
-                entry.insert(value);
-                updated = true;
-            }
+        if ensure_default_bindings(&mut settings) {
+            updated = true;
         }
 
         if updated {
@@ -1154,6 +1149,31 @@ pub fn get_settings(app: &AppHandle) -> AppSettings {
     }
 
     settings
+}
+
+/// Supply missing bindings and replace an obsolete lone-Shift binding before
+/// any shortcut backend registers it. Do not change valid user choices.
+fn ensure_default_bindings(settings: &mut AppSettings) -> bool {
+    use std::collections::hash_map::Entry;
+    let mut updated = false;
+    for (id, default) in get_default_settings().bindings {
+        match settings.bindings.entry(id) {
+            Entry::Vacant(entry) => {
+                entry.insert(default);
+                updated = true;
+            }
+            Entry::Occupied(mut entry)
+                if !shengxie_core::binding_policy::binding_allowed(
+                    &entry.get().current_binding,
+                ) =>
+            {
+                entry.get_mut().current_binding = default.current_binding;
+                updated = true;
+            }
+            _ => {}
+        }
+    }
+    updated
 }
 
 /// Rebuilds settings from a store value that failed to deserialize as a whole.
@@ -1717,6 +1737,28 @@ mod tests {
         assert_eq!(salvaged.paste_delay_ms, default_paste_delay_ms());
         assert_eq!(salvaged.sound_theme, default_sound_theme());
         assert_eq!(salvaged.custom_words, vec!["handy".to_string()]);
+    }
+
+    #[test]
+    fn invalid_single_shift_binding_uses_default_without_resetting_other_bindings() {
+        let mut settings = get_default_settings();
+        settings
+            .bindings
+            .get_mut("transcribe")
+            .unwrap()
+            .current_binding = "shift_left".into();
+        settings
+            .bindings
+            .get_mut("transcribe_with_post_process")
+            .unwrap()
+            .current_binding = "ctrl+shift+d".into();
+        assert!(ensure_default_bindings(&mut settings));
+        assert_eq!(settings.bindings["transcribe"].current_binding, "alt_right");
+        assert_eq!(
+            settings.bindings["transcribe_with_post_process"].current_binding,
+            "ctrl+shift+d"
+        );
+        assert!(!ensure_default_bindings(&mut settings));
     }
 
     #[test]

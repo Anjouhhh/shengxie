@@ -13,6 +13,9 @@ async changeBinding(id: string, binding: string) : Promise<Result<BindingRespons
     else return { status: "error", error: e  as any };
 }
 },
+async hasImeBindingConflict(binding: string) : Promise<boolean> {
+    return await TAURI_INVOKE("has_ime_binding_conflict", { binding });
+},
 async resetBinding(id: string) : Promise<Result<BindingResponse, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("reset_binding", { id }) };
