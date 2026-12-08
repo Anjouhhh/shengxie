@@ -22,7 +22,6 @@ fn canonical_part(part: &str) -> String {
         | "control_right" | "rcontrol" => "ctrl".into(),
         "shift" | "shiftleft" | "shift_left" | "lshift" | "shiftright" | "shift_right"
         | "rshift" => "shift".into(),
-        " " => "space".into(),
         _ => p,
     }
 }
@@ -30,7 +29,7 @@ fn canonical_part(part: &str) -> String {
 fn parts(binding: &str) -> BTreeSet<String> {
     binding
         .split('+')
-        .filter(|p| !p.trim().is_empty() || *p == " ")
+        .filter(|p| !p.trim().is_empty())
         .map(canonical_part)
         .collect()
 }
@@ -43,15 +42,8 @@ pub fn binding_warning(binding: &str) -> Option<BindingWarning> {
 
 /// A lone Shift (either side) is refused: it fires on every capital letter.
 pub fn binding_allowed(binding: &str) -> bool {
-    let raw: Vec<&str> = binding
-        .split('+')
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .collect();
-    if raw.is_empty() {
-        return false;
-    }
-    !(raw.len() == 1 && canonical_part(raw[0]) == "shift")
+    let parts = parts(binding);
+    !parts.is_empty() && !(parts.len() == 1 && parts.contains("shift"))
 }
 
 #[cfg(test)]
@@ -79,7 +71,15 @@ mod tests {
 
     #[test]
     fn shift_alone_rejected() {
-        for b in ["shift", "shift_left", "shift_right", "Shift_Left", "rshift"] {
+        for b in [
+            "shift",
+            "shift_left",
+            "shift_right",
+            "Shift_Left",
+            "rshift",
+            "shift+shift",
+            "shift_left+shift_right",
+        ] {
             assert!(!binding_allowed(b), "{b} must be refused");
         }
         assert!(binding_allowed("ctrl+shift+d"));

@@ -179,11 +179,13 @@ impl ModelCaps {
         }
     }
 
-    /// Target cut point in ms: `min(30 s, ceiling − 5 s)`, never below 1 s.
+    /// Target cut point: `min(30 s, ceiling − 5 s)` with a positive fallback
+    /// for tiny reported limits. The fallback must not exceed the ceiling.
     pub fn target_chunk_ms(&self) -> i64 {
         CHUNK_TARGET_MS
             .min(self.max_chunk_ms() - CHUNK_HEADROOM_MS)
             .max(1_000)
+            .min(self.max_chunk_ms())
     }
 
     pub fn max_chunk_samples(&self, rate: usize) -> usize {
@@ -308,6 +310,8 @@ mod tests {
         let caps = ModelCaps::declared("m", 4_000, false, &entry(1, true));
         assert_eq!(caps.max_chunk_ms(), 4_000);
         assert_eq!(caps.target_chunk_ms(), 1_000);
+        let tiny = caps.refine(500, false);
+        assert_eq!(tiny.target_chunk_ms(), 500);
     }
 
     #[test]

@@ -200,7 +200,7 @@ impl SessionGate {
 
     fn publish(&self, s: &State) {
         let v = match s.current {
-            Some((id, phase)) if !matches!(phase, Phase::Finished { .. }) => id.0.wrapping_add(1),
+            Some((id, phase)) if !matches!(phase, Phase::Finished { .. }) => id.0 + 1,
             _ => 0,
         };
         self.published.store(v, Ordering::SeqCst);
@@ -217,11 +217,12 @@ impl SessionGate {
     /// start capture or the `MAX_HOLD` timer.
     pub fn begin(&self, id: SessionId, _now: Instant) -> bool {
         let mut s = self.lock();
-        let allowed = match s.current {
-            None => true,
-            Some((prev, Phase::Finished { .. })) => id > prev,
-            Some(_) => false,
-        };
+        let allowed = id.0 != u64::MAX
+            && match s.current {
+                None => true,
+                Some((prev, Phase::Finished { .. })) => id > prev,
+                Some(_) => false,
+            };
         if allowed {
             s.set(
                 id,
