@@ -58,26 +58,16 @@ export const getSupportedLanguage = (
   if (!langCode) return null;
 
   const normalized = langCode.toLowerCase().replace(/_/g, "-");
-  const subtags = normalized.split("-");
-  const language = subtags[0];
-  const isHant = subtags.includes("hant");
-  const isHans = subtags.includes("hans");
-  const isTraditionalRegion = ["tw", "hk", "mo"].some((region) =>
-    subtags.includes(region),
-  );
+  const language = normalized.split("-")[0];
 
   // Try exact match first
   let supported = SUPPORTED_LANGUAGES.find(
     (lang) => lang.code.toLowerCase() === normalized,
   );
   if (!supported) {
-    let fallback = language;
-    if (language === "zh" && (isHant || (!isHans && isTraditionalRegion))) {
-      fallback = "zh-tw";
-    } else if (language === "yue") {
-      // Cantonese uses Traditional Chinese unless explicitly tagged as Hans.
-      fallback = isHans ? "zh" : "zh-tw";
-    }
+    // Shengxie ships only `zh` (Simplified) and `en`: every Chinese locale,
+    // Traditional and Cantonese included, falls back to `zh`.
+    const fallback = language === "yue" ? "zh" : language;
     supported = SUPPORTED_LANGUAGES.find(
       (lang) => lang.code.toLowerCase() === fallback,
     );

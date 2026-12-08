@@ -16,10 +16,15 @@ concurrency:
 jobs:
   rust-tests:
     runs-on: ubuntu-24.04
+    # A stalled apt mirror once held this job for 50+ minutes with no output
+    # (main dc24ad99, run 48091570706 attempt 1); fail fast instead of waiting
+    # for GitHub's 6-hour default.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
 
       - name: Install system dependencies
+        timeout-minutes: 10
         run: |
           sudo apt-get update
           # libvulkan-dev + glslc + spirv-headers let transcribe-cpp-sys build
