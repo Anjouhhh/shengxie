@@ -148,6 +148,41 @@ jobs:
           if (-not ($stagedDlls | Where-Object { $_.Name -like "*transcribe*" })) { throw "Staging is missing transcribe runtime DLLs" }
           if (-not ($stagedDlls | Where-Object { $_.Name -like "*ggml*" })) { throw "Staging is missing ggml runtime DLLs" }
 
+      # Coexistence smoke, part 1 (plan T0b): install upstream Handy 0.10.3
+      # BEFORE Shengxie, start it once so it creates its own data, then record
+      # a baseline of its install and data dirs. Part 2 runs after the
+      # Shengxie install smoke and checks nothing of Handy's changed.
+      - name: Coexistence smoke (1/2) - install Handy 0.10.3 first
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . ./.github/scripts/coexist-lib.ps1
+          New-Item -ItemType Directory -Force -Path $CoexistDir | Out-Null
+          $url = "https://github.com/cjpais/Handy/releases/download/v0.10.3/Handy_0.10.3_x64-setup.exe"
+          $expectedSha = "aefe94ed92b2caa89813827fbc08e230b2809edda9c381a0f7e576353d7d437a"
+          $setup = Join-Path $env:RUNNER_TEMP "Handy_0.10.3_x64-setup.exe"
+          Invoke-WebRequest -Uri $url -OutFile $setup
+          $sha = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
+          Log "handy installer sha256=$sha"
+          if ($sha -ne $expectedSha) { throw "Handy 0.10.3 installer SHA-256 mismatch: $sha" }
+          $p = Start-Process -FilePath $setup -ArgumentList @("/S") -Wait -PassThru
+          Log "handy silent install exit $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "Handy silent install failed: $($p.ExitCode)" }
+          $handy = Get-AppInstall "Handy" "handy.exe"
+          Log "handy install dir: $($handy.Dir)"
+          Log "handy exe: $($handy.Exe)"
+
+          Assert-Starts "Handy" $handy.Exe
+          foreach ($d in $HandyDataDirs) {
+            if (-not (Test-Path $d)) { Log "handy data dir absent after first run: $d" }
+          }
+          if (-not (Test-Path $HandyDataDirs[0])) { throw "Handy did not create $($HandyDataDirs[0])" }
+          Save-Snapshot @($handy.Dir) "handy-install-before.txt"
+          Save-Snapshot $HandyDataDirs "handy-data-before.txt"
+          foreach ($d in $ShengxieDataDirs) {
+            if (Test-Path $d) { throw "Shengxie data dir exists before Shengxie was installed: $d" }
+          }
+
       # Install smoke (plan T0): silent install, then the installed binary must
       # list every offered catalog model, ship every staged DLL including the
       # per-ISA ggml-cpu-* variants (review S1), and pass the window self-test
@@ -217,6 +252,58 @@ jobs:
             Write-Host "self-test-window run $i exit $($p.ExitCode)"
             if ($p.ExitCode -ne 0) { throw "--self-test-window run $i exited $($p.ExitCode)" }
           }
+
+      # Coexistence smoke, part 2: Shengxie is now installed next to Handy.
+      # Both must start (alone and side by side), keep separate data dirs
+      # (%APPDATA%\com.pais.handy vs %APPDATA%\com.anjou.shengxie), and
+      # neither may change the other's install or data.
+      - name: Coexistence smoke (2/2) - Shengxie next to Handy
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . ./.github/scripts/coexist-lib.ps1
+          $handy = Get-AppInstall "Handy" "handy.exe"
+          $shengxie = Get-AppInstall "Shengxie" "shengxie.exe"
+          Log "handy exe: $($handy.Exe)"
+          Log "shengxie exe: $($shengxie.Exe)"
+          if ($handy.Dir -ieq $shengxie.Dir) { throw "Handy and Shengxie share an install dir: $($handy.Dir)" }
+
+          # Installing and smoke-testing Shengxie left Handy untouched.
+          Save-Snapshot @($handy.Dir) "handy-install-after-shengxie-install.txt"
+          Assert-SameSnapshot "handy-install-before.txt" "handy-install-after-shengxie-install.txt"
+          Save-Snapshot $HandyDataDirs "handy-data-after-shengxie-install.txt"
+          Assert-SameSnapshot "handy-data-before.txt" "handy-data-after-shengxie-install.txt"
+
+          # Shengxie alone: starts, writes only its own data dir.
+          Assert-Starts "Shengxie" $shengxie.Exe
+          if (-not (Test-Path $ShengxieDataDirs[0])) { throw "Shengxie did not create $($ShengxieDataDirs[0])" }
+          Save-Snapshot $HandyDataDirs "handy-data-after-shengxie-run.txt"
+          Assert-SameSnapshot "handy-data-before.txt" "handy-data-after-shengxie-run.txt"
+          Save-Snapshot $ShengxieDataDirs "shengxie-data-before-handy-run.txt"
+
+          # Handy alone again: starts, leaves Shengxie's data untouched.
+          Assert-Starts "Handy" $handy.Exe
+          Save-Snapshot $ShengxieDataDirs "shengxie-data-after-handy-run.txt"
+          Assert-SameSnapshot "shengxie-data-before-handy-run.txt" "shengxie-data-after-handy-run.txt"
+
+          # Side by side: both running at once (separate single-instance locks).
+          Assert-StartsTogether @(
+            @{ Name = "Handy"; Exe = $handy.Exe },
+            @{ Name = "Shengxie"; Exe = $shengxie.Exe }
+          )
+          foreach ($d in @($HandyDataDirs[0], $ShengxieDataDirs[0])) {
+            if (-not (Test-Path $d)) { throw "Missing data dir after side-by-side run: $d" }
+          }
+          Log "data dirs: handy=$($HandyDataDirs[0]) shengxie=$($ShengxieDataDirs[0])"
+          Log "COEXISTENCE SMOKE PASSED"
+
+      - name: Upload coexistence evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: coexistence-smoke
+          path: ${{ runner.temp }}/coexist/
+          retention-days: 30
 
       - name: Upload installer
         uses: actions/upload-artifact@v7

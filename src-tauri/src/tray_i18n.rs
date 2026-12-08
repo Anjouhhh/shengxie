@@ -14,7 +14,6 @@
 //! 3. Update tray.rs to use the new field (e.g., strings.new_field)
 
 use crate::chinese_script::chinese_script_for_locale;
-use crate::settings::ChineseScript;
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
 
@@ -35,8 +34,9 @@ pub fn get_tray_translations(locale: Option<String>) -> TrayStrings {
     let exact_match = TRANSLATIONS
         .iter()
         .find_map(|(code, strings)| code.eq_ignore_ascii_case(&normalized).then_some(strings));
+    // Shengxie ships only `zh` (Simplified) and `en`: every Chinese locale,
+    // Traditional included, falls back to `zh` rather than to English.
     let fallback = match chinese_script_for_locale(&normalized) {
-        Some(ChineseScript::TraditionalTw | ChineseScript::TraditionalHk) => "zh-TW",
         Some(_) => "zh",
         None => language,
     };
@@ -55,16 +55,17 @@ mod tests {
     #[test]
     fn resolves_locale_fallbacks() {
         for (locale, expected) in [
-            ("zh-Hant-TW", "zh-TW"),
-            ("zh-Hant-HK", "zh-TW"),
-            ("zh-HK", "zh-TW"),
-            ("zh-MO", "zh-TW"),
-            ("ZH-TW", "zh-TW"),
-            ("zh_Hant_TW", "zh-TW"),
+            ("zh-Hant-TW", "zh"),
+            ("zh-Hant-HK", "zh"),
+            ("zh-HK", "zh"),
+            ("zh-MO", "zh"),
+            ("ZH-TW", "zh"),
+            ("zh_Hant_TW", "zh"),
             ("zh-Hans-CN", "zh"),
-            ("yue-Hant-HK", "zh-TW"),
+            ("yue-Hant-HK", "zh"),
             ("yue-Hans-CN", "zh"),
-            ("fr-FR", "fr"),
+            ("en-US", "en"),
+            ("fr-FR", "en"),
             ("xx-YY", "en"),
         ] {
             assert_eq!(
