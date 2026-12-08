@@ -1,6 +1,6 @@
 # E1 — Windows hotkey release provenance
 
-Baseline: Shengxie `b7cd0d539b4e3783a4c013dae177dbb748764aca`, `handy-keys` 0.3.5 as pinned in `src-tauri/Cargo.lock`. This is a **source inspection**, not a Windows measurement. No microphone capture or interactive Windows run was performed.
+Baseline: Shengxie `b7cd0d539b4e3783a4c013dae177dbb748764aca`, `handy-keys` 0.3.5 as pinned in `src-tauri/Cargo.lock`. Evidence so far is **source inspection and a Linux-to-Windows compile check**, not Windows measurement. No microphone capture or interactive Windows run was performed.
 
 ## (f) Provenance — upstream public event cannot distinguish sources
 
@@ -13,7 +13,7 @@ Baseline: Shengxie `b7cd0d539b4e3783a4c013dae177dbb748764aca`, `handy-keys` 0.3.
 
 | Case | Status | Evidence needed |
 |---|---|---|
-| a — extended right Alt injection | Not run | Windows runner probe: extended `VK_RMENU` down/up and received edge provenance |
+| a — extended right Alt injection | Probe cross-checks; not run | See [probe instructions](probe/README.md); Windows manager must observe pressed/released. This cannot establish edge provenance. |
 | b — lock vs synthetic release order | Pending interactive Windows | Timestamp both original producers; test both event orderings using a controlled event source |
 | c — power broadcasts | Pending Windows | Timestamp suspend/resume messages and record power model |
 | d — elevated foreground | Pending interactive Windows | Observe right Alt down/up, no inference from Linux |

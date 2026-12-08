@@ -1,0 +1,78 @@
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("E1 probe requires an interactive Windows desktop. No experiment was run.");
+    std::process::exit(2);
+}
+
+#[cfg(windows)]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use handy_keys::{Hotkey, HotkeyManager, HotkeyState};
+    use std::{
+        mem::size_of,
+        thread,
+        time::{Duration, Instant},
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+        KEYEVENTF_KEYUP, VK_RMENU,
+    };
+
+    if !std::env::args().skip(1).eq(["--inject-right-alt"]) {
+        return Err("Pass --inject-right-alt from an ordinary interactive Windows desktop. Close Shengxie/Handy first, focus a non-sensitive window and do not touch the keyboard during the probe.".into());
+    }
+    let manager = HotkeyManager::new()?;
+    let id = manager.register("alt_right".parse::<Hotkey>()?)?;
+    let started = Instant::now();
+    for key_up in [false, true] {
+        let flags = if key_up {
+            KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP
+        } else {
+            KEYEVENTF_EXTENDEDKEY
+        };
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_RMENU,
+                    dwFlags: flags,
+                    ..Default::default()
+                },
+            },
+        };
+        let accepted = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
+        println!(
+            "{}us SendInput key_up={key_up} accepted={accepted}",
+            started.elapsed().as_micros()
+        );
+        if accepted != 1 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if !key_up {
+            thread::sleep(Duration::from_millis(80));
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut observed = Vec::new();
+    while Instant::now() < deadline {
+        while let Some(event) = manager.try_recv() {
+            println!(
+                "{}us manager event: {event:?}",
+                started.elapsed().as_micros()
+            );
+            if event.id == id {
+                observed.push(event.state);
+            }
+        }
+        if observed.len() >= 2 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    manager.unregister(id)?;
+    if observed != [HotkeyState::Pressed, HotkeyState::Released] {
+        return Err(format!("Expected exactly Pressed then Released, got {observed:?}").into());
+    }
+    println!("E1(a): manager observed injected right Alt down/up. No physical-edge, notification-order or microphone evidence.");
+    Ok(())
+}
