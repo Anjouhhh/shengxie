@@ -190,7 +190,9 @@ jobs:
           $catalog = Get-Content src-tauri/src/catalog/catalog.json -Raw | ConvertFrom-Json
           $expected = @($catalog.models | Where-Object {
             $_.role -eq "asr" -and $_.files.($_.quant) -and -not $_.files.($_.quant).filename.Contains("/")
-          } | ForEach-Object { $_.id })
+          } | ForEach-Object { "$($_.repository)/$($_.files.($_.quant).filename)" })
+          # Registry ids are "{repository}/{default filename}" (catalog/mod.rs
+          # ModelDescriptor.id), not the catalog's short `id` field.
           # shengxie.exe is a GUI-subsystem binary: `& $exe` does not wait for
           # it and closes the stdout pipe early (os error 232) with no
           # $LASTEXITCODE. Run it to completion with stdout in a file instead.
