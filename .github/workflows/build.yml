@@ -191,9 +191,19 @@ jobs:
           $expected = @($catalog.models | Where-Object {
             $_.role -eq "asr" -and $_.files.($_.quant) -and -not $_.files.($_.quant).filename.Contains("/")
           } | ForEach-Object { $_.id })
-          $json = & $exe --list-models --json
-          if ($LASTEXITCODE -ne 0) { throw "shengxie.exe --list-models --json exited $LASTEXITCODE" }
-          $listed = @(($json | Out-String | ConvertFrom-Json) | ForEach-Object { $_.id })
+          # shengxie.exe is a GUI-subsystem binary: `& $exe` does not wait for
+          # it and closes the stdout pipe early (os error 232) with no
+          # $LASTEXITCODE. Run it to completion with stdout in a file instead.
+          $outFile = Join-Path $env:RUNNER_TEMP "list-models.json"
+          $errFile = Join-Path $env:RUNNER_TEMP "list-models.stderr.txt"
+          $lm = Start-Process -FilePath $exe -ArgumentList @("--list-models", "--json") `
+            -Wait -PassThru -NoNewWindow -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+          Write-Host "--list-models --json exit $($lm.ExitCode)"
+          if ($lm.ExitCode -ne 0) {
+            Get-Content $errFile -ErrorAction SilentlyContinue | Write-Host
+            throw "shengxie.exe --list-models --json exited $($lm.ExitCode)"
+          }
+          $listed = @((Get-Content $outFile -Raw | ConvertFrom-Json) | ForEach-Object { $_.id })
           $missing = @($expected | Where-Object { $listed -notcontains $_ })
           Write-Host "Expected $($expected.Count) offered models, listed $($listed.Count)"
           if ($missing.Count -gt 0) { throw "--list-models is missing: $($missing -join ', ')" }
