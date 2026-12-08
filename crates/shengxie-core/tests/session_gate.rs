@@ -608,3 +608,30 @@ fn live_session_does_not_wait_for_commit_lock() {
     release_query.wait();
     assert!(is_proceed(&committer.join().unwrap()));
 }
+
+#[test]
+fn pending_cancel_cannot_skip_claim() {
+    let (gate, clock) = (SessionGate::new(), Clock::new());
+    assert!(gate.begin(S41, clock.at(0)));
+    let ticket = gate.interrupt_session(S41, Interrupt::UserCancel).unwrap();
+    gate.complete_cancel(S41);
+    gate.finish(S41);
+    assert!(!gate.begin(S42, clock.at(1)));
+    assert_eq!(gate.live_session(), Some(S41));
+    run_cancel(&gate, ticket);
+    assert!(gate.begin(S42, clock.at(2)));
+}
+
+#[test]
+fn published_generation_reserves_only_the_overflow_value() {
+    let (gate, clock) = (SessionGate::new(), Clock::new());
+    let first = SessionId(0);
+    assert!(gate.begin(first, clock.at(0)));
+    assert_eq!(gate.live_session(), Some(first));
+    gate.finish(first);
+    assert_eq!(gate.live_session(), None);
+    assert!(!gate.begin(SessionId(u64::MAX), clock.at(1)));
+    let last = SessionId(u64::MAX - 1);
+    assert!(gate.begin(last, clock.at(2)));
+    assert_eq!(gate.live_session(), Some(last));
+}
