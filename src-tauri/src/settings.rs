@@ -1674,7 +1674,8 @@ mod tests {
         assert_eq!(settings.bindings["transcribe"].current_binding, "f13");
         assert_eq!(settings.log_level, LogLevel::Debug);
         assert_eq!(settings.sound_theme, SoundTheme::Pop);
-        assert!(settings.filler_word_removal_enabled);
+        // Not in the v0.9 store, so it takes Shengxie's default: off.
+        assert!(!settings.filler_word_removal_enabled);
         assert_eq!(settings.vad_backend, VadBackend::Silero);
         assert!(
             settings.long_form_chunking,
@@ -2042,15 +2043,13 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_activation_defaults_to_hold_or_toggle_without_legacy_key() {
+    fn shortcut_activation_keeps_the_default_without_legacy_key() {
         let mut settings = get_default_settings();
         let raw = serde_json::json!({ "selected_model": "" });
 
         apply_settings_migrations(&mut settings, &raw);
-        assert_eq!(
-            settings.shortcut_activation,
-            ShortcutActivation::HoldOrToggle
-        );
+        // Shengxie's default is push-to-talk; no legacy key, no change.
+        assert_eq!(settings.shortcut_activation, ShortcutActivation::PushToTalk);
     }
 
     #[test]
