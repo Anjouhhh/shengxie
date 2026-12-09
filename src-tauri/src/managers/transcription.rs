@@ -26,6 +26,7 @@ use live::LiveSession;
 use log::{debug, error, info, warn};
 use policy::{batch_decode, live_decode, BatchDecode, ModelTraits};
 use serde::{Deserialize, Serialize};
+use shengxie_core::transcription_backend::TranscriptionBackend;
 use specta::Type;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -36,6 +37,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tauri_specta::Event;
 use transcribe_cpp::{Backend, RunOptions, Task, Transcript};
 
+mod backend;
 mod chunked;
 mod job;
 mod live;
@@ -672,6 +674,7 @@ impl TranscriptionManager {
                     .cloned()
                     .map(|caps| {
                         caps.refine(info.capabilities.max_audio_ms, info.supports_vocabulary)
+                            .with_streaming(info.capabilities.supports_streaming)
                     }),
             });
         }
@@ -1090,7 +1093,12 @@ impl TranscriptionManager {
         let mark = self.engine.cancel_mark();
         self.touch_activity();
         let batch = self.batch_context(&audio)?;
-        self.transcribe_cpp(mark, batch, audio)
+        // R4-53: the run goes through the backend interface, which is told
+        // only what the model's capabilities allow.
+        let local = backend::LocalBatch::new(self, mark, batch);
+        let request = local.request(audio);
+        let output = local.transcribe(request).map_err(backend::into_anyhow)?;
+        Ok(local.into_outcome(output))
     }
 
     /// Waits out any model load, then reads what a batch transcription of
@@ -1193,7 +1201,7 @@ impl TranscriptionManager {
         mark: CancelMark,
         batch: BatchContext,
         audio: Vec<f32>,
-    ) -> Result<RunOutcome> {
+    ) -> std::result::Result<RunOutcome, EngineError> {
         let BatchContext {
             info,
             settings,
@@ -1212,12 +1220,9 @@ impl TranscriptionManager {
                 &active_model,
                 settings.vad_backend,
                 traits,
-            )
-            .map_err(engine_error)?,
+            )?,
             BatchDecode::Whole => {
-                let transcript = self
-                    .run_batch(mark, audio, &setup.run_options, &active_model)
-                    .map_err(engine_error)?;
+                let transcript = self.run_batch(mark, audio, &setup.run_options, &active_model)?;
                 (vec![transcript], setup)
             }
         };
@@ -1289,7 +1294,23 @@ struct RunOutcome {
 /// unsupported, so the verdict never refuses a load
 /// ([`shengxie_win::model_policy`] allows loading for every verdict).
 fn admit_load(model_info: &ModelInfo, cpu: CpuSpeed) -> std::result::Result<(), &'static str> {
-    if !model_info.is_downloaded {
+    admit_load_with(
+        model_info,
+        crate::catalog::declared_caps(&model_info.id),
+        cpu,
+    )
+}
+
+/// [`admit_load`] with the model's capabilities given. The download check
+/// follows them (R4-53): only a model that needs a local artifact must be
+/// downloaded. Unlisted models have no capabilities and count as local.
+fn admit_load_with(
+    model_info: &ModelInfo,
+    caps: Option<&shengxie_core::model_caps::ModelCaps>,
+    cpu: CpuSpeed,
+) -> std::result::Result<(), &'static str> {
+    let needs_artifact = caps.is_none_or(|caps| caps.needs_local_artifact());
+    if needs_artifact && !model_info.is_downloaded {
         return Err("Model not downloaded");
     }
     if !shengxie_win::model_policy(cpu).allow_load {
@@ -2557,6 +2578,43 @@ mod tests {
                 model.id
             );
         }
+    }
+
+    /// R4-53: the download check follows capabilities. An entry that needs
+    /// the network has no artifact, so it is admitted without one; the same
+    /// entry as a local model is still refused. Pure logic: no such entry is
+    /// in the bundled catalog.
+    #[test]
+    fn network_entry_is_admitted_without_download() {
+        use crate::managers::model::DiskStatus;
+
+        let not_downloaded = DiskStatus {
+            is_downloaded: false,
+            is_downloading: false,
+            partial_size: 0,
+        };
+        let desc = crate::catalog::CATALOG.first().unwrap();
+        let model = desc.to_model_info(&not_downloaded);
+        let mut caps = crate::catalog::declared_caps(&desc.id).unwrap().clone();
+        assert!(!caps.requires_network);
+        for cpu in [CpuSpeed::Normal, CpuSpeed::Slow] {
+            assert_eq!(
+                admit_load_with(&model, Some(&caps), cpu),
+                Err("Model not downloaded")
+            );
+        }
+        caps.requires_network = true;
+        for cpu in [CpuSpeed::Normal, CpuSpeed::Slow] {
+            assert_eq!(admit_load_with(&model, Some(&caps), cpu), Ok(()));
+        }
+        // An unlisted model has no capabilities and stays local.
+        assert_eq!(
+            admit_load_with(&model, None, CpuSpeed::Normal),
+            Err("Model not downloaded")
+        );
+        assert!(!crate::catalog::CATALOG
+            .iter()
+            .any(|desc| crate::catalog::requires_network(&desc.id)));
     }
 }
 

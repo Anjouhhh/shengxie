@@ -347,7 +347,8 @@ fn build_catalog(overlay: &Overlay) -> Result<Vec<(ModelDescriptor, ModelCaps)>,
             model.long_form_strategy.as_deref() == Some("soft-window"),
             entry,
         )
-        .with_language_detector(detector);
+        .with_language_detector(detector)
+        .with_streaming(model.capabilities.streaming);
         rows.push((descriptor, caps));
     }
     rows.sort_by_key(|(_, caps)| caps.rank);
@@ -377,6 +378,12 @@ pub fn declared_caps(id: &str) -> Option<&'static ModelCaps> {
         .iter()
         .find(|(desc, caps)| desc.id == id || caps.id == id)
         .map(|(_, caps)| caps)
+}
+
+/// Whether `id` runs on a network backend and so has no artifact to
+/// download (R4-53). False for every V1 model and for unlisted models.
+pub fn requires_network(id: &str) -> bool {
+    declared_caps(id).is_some_and(|caps| caps.requires_network)
 }
 
 /// The spoken-language detector the catalog names (`languageDetector`): the

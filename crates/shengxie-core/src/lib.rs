@@ -4,3 +4,4 @@
 pub mod binding_policy;
 pub mod hotkey_guard;
 pub mod model_caps;
+pub mod transcription_backend;

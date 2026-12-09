@@ -33,6 +33,10 @@ pub struct OverlayEntry {
     /// License and credits shown before downloading the artifact.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attribution: Option<ModelAttribution>,
+    /// The backend runs remotely and has no local artifact (R4-53). No V1
+    /// entry sets it; absent means false, so existing overlays parse as-is.
+    #[serde(default)]
+    pub requires_network: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -141,6 +145,12 @@ pub struct ModelCaps {
     pub hotword_verified: bool,
     /// Auto language needs the separate detector (download it alongside).
     pub needs_language_detector: bool,
+    /// Runs on a remote service instead of a downloaded artifact (R4-53).
+    pub requires_network: bool,
+    /// Takes a whole clip in one request.
+    pub batch: bool,
+    /// Decodes while audio is still arriving. `None` = unknown.
+    pub streaming: Option<bool>,
     pub source: CapSource,
 }
 
@@ -164,8 +174,43 @@ impl ModelCaps {
             gpu_recommended: overlay.gpu_recommended,
             hotword_verified: overlay.hotword_verified,
             needs_language_detector: false,
+            requires_network: overlay.requires_network,
+            batch: true,
+            streaming: None,
             source: CapSource::Declared,
         }
+    }
+
+    /// Capabilities of a local model the overlay does not list (a custom
+    /// model): nothing declared, so it ranks last and is never recommended.
+    /// Call [`ModelCaps::refine`] once it is loaded.
+    pub fn unlisted(id: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            rank: u32::MAX,
+            recommended: false,
+            max_audio_ms: 0,
+            soft_window: false,
+            vocabulary: None,
+            gpu_recommended: false,
+            hotword_verified: false,
+            needs_language_detector: false,
+            requires_network: false,
+            batch: true,
+            streaming: None,
+            source: CapSource::Declared,
+        }
+    }
+
+    pub fn with_streaming(mut self, streaming: bool) -> Self {
+        self.streaming = Some(streaming);
+        self
+    }
+
+    /// Whether loading needs a downloaded artifact. Only a network backend
+    /// does without one; every local model still needs its file.
+    pub fn needs_local_artifact(&self) -> bool {
+        !self.requires_network
     }
 
     pub fn with_language_detector(mut self, needs: bool) -> Self {
@@ -285,6 +330,7 @@ mod tests {
             hotword_verified: false,
             language_plan: None,
             attribution: None,
+            requires_network: false,
         }
     }
 
@@ -328,6 +374,42 @@ mod tests {
         assert_eq!(loaded.source, CapSource::Loaded);
         assert_eq!(loaded.max_audio_ms, 20_000);
         assert_eq!(loaded.vocabulary, Some(true));
+    }
+
+    #[test]
+    fn requires_network_defaults_to_false() {
+        let json = r#"{"models":[{"id":"a","rank":1,"recommended":true,"gpuRecommended":false,"vocabulary":false}]}"#;
+        let overlay = Overlay::parse(json).unwrap();
+        assert!(!overlay.models[0].requires_network);
+        let caps = ModelCaps::declared("a", 0, false, &overlay.models[0]);
+        assert!(!caps.requires_network);
+        assert!(caps.needs_local_artifact());
+        assert!(caps.batch);
+        assert_eq!(caps.streaming, None);
+        assert_eq!(caps.with_streaming(true).streaming, Some(true));
+    }
+
+    #[test]
+    fn network_entry_needs_no_local_artifact() {
+        let json = r#"{"models":[{"id":"a","rank":1,"recommended":true,"gpuRecommended":false,"vocabulary":true,"requiresNetwork":true}]}"#;
+        let overlay = Overlay::parse(json).unwrap();
+        let caps = ModelCaps::declared("a", 0, false, &overlay.models[0]);
+        assert!(caps.requires_network);
+        assert!(!caps.needs_local_artifact());
+        // Loading refines the limits; it never turns a network entry local.
+        assert!(caps.refine(0, true).requires_network);
+    }
+
+    #[test]
+    fn unlisted_model_is_local_and_unranked() {
+        let caps = ModelCaps::unlisted("custom");
+        assert!(caps.needs_local_artifact());
+        assert!(!caps.recommended);
+        assert_eq!(caps.rank, u32::MAX);
+        assert_eq!(caps.vocabulary, None);
+        let loaded = caps.refine(10_000, true);
+        assert_eq!(loaded.vocabulary, Some(true));
+        assert_eq!(loaded.source, CapSource::Loaded);
     }
 
     #[test]
