@@ -11,15 +11,15 @@ Baseline: Shengxie `b7cd0d539b4e3783a4c013dae177dbb748764aca`, `handy-keys` 0.3.
 
 ## Measurement matrix
 
-| Case | Status | Evidence needed |
-|---|---|---|
-| a — extended right Alt injection | Probe cross-checks; not run | See [probe instructions](probe/README.md); Windows manager must observe pressed/released. This cannot establish edge provenance. |
-| b — lock vs synthetic release order | Pending interactive Windows | Timestamp both original producers; test both event orderings using a controlled event source |
-| c — power broadcasts | Pending Windows | Timestamp suspend/resume messages and record power model |
-| d — elevated foreground | Pending interactive Windows | Observe right Alt down/up, no inference from Linux |
-| e — desktop status | Pending interactive Windows | Record failure/non-Default/locked for lock and consent desktop |
-| f — source fields | Source inspection only | See above; validate patched provenance separately |
-| g — notification delayed or lost | Core logic tested, pending app pipeline/Windows | No history, no paste, next session works |
-| h — interrupt after commit | Pending app pipeline/Windows | Prevent insertion into unsafe/changed target, retain committed history, report not inserted |
-| i — stream close after cancel | Pending app pipeline/Windows | Observe actual closure before next session; include reconnect/unlock/resume |
-| j — desktop query vs interrupt | Core lock ordering tested, pending app pipeline/Windows | Observe history count and emitted keys, not just pure gate result |
+| Case                                | Status                                                  | Evidence needed                                                                                                                  |
+| ----------------------------------- | ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| a — extended right Alt injection    | Probe cross-checks; not run                             | See [probe instructions](probe/README.md); Windows manager must observe pressed/released. This cannot establish edge provenance. |
+| b — lock vs synthetic release order | Pending interactive Windows                             | Timestamp both original producers; test both event orderings using a controlled event source                                     |
+| c — power broadcasts                | Pending Windows                                         | Timestamp suspend/resume messages and record power model                                                                         |
+| d — elevated foreground             | Pending interactive Windows                             | Observe right Alt down/up, no inference from Linux                                                                               |
+| e — desktop status                  | Pending interactive Windows                             | Record failure/non-Default/locked for lock and consent desktop                                                                   |
+| f — source fields                   | Source inspection only                                  | See above; validate patched provenance separately                                                                                |
+| g — notification delayed or lost    | Core logic tested, pending app pipeline/Windows         | No history, no paste, next session works                                                                                         |
+| h — interrupt after commit          | Pending app pipeline/Windows                            | Prevent insertion into unsafe/changed target, retain committed history, report not inserted                                      |
+| i — stream close after cancel       | Pending app pipeline/Windows                            | Observe actual closure before next session; include reconnect/unlock/resume                                                      |
+| j — desktop query vs interrupt      | Core lock ordering tested, pending app pipeline/Windows | Observe history count and emitted keys, not just pure gate result                                                                |

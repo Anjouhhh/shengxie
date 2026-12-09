@@ -70,23 +70,13 @@
       "maxAudioSeconds": 19514.88,
       "longFormStrategy": "hard-cap",
       "languageDetection": false,
-      "languages": [
-        "zh",
-        "en",
-        "ja"
-      ]
+      "languages": ["zh", "en", "ja"]
     },
     "SenseVoiceSmall": {
       "maxAudioSeconds": 30,
       "longFormStrategy": "soft-window",
       "languageDetection": true,
-      "languages": [
-        "zh",
-        "yue",
-        "en",
-        "ja",
-        "ko"
-      ]
+      "languages": ["zh", "yue", "en", "ja", "ko"]
     }
   }
 }
