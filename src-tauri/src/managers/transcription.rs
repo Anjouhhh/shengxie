@@ -1459,7 +1459,10 @@ fn run_setup(info: &LoadedInfo, settings: &AppSettings, language: LanguageDecisi
     }
 }
 
-/// A batch run's error: a cancel stays recognisable as one.
+/// A batch run's error: a cancel stays recognisable as one. Batch runs now
+/// map their errors through the backend interface; this is the form they had
+/// before it, which a test holds that mapping to.
+#[cfg(test)]
 fn engine_error(e: EngineError) -> anyhow::Error {
     match e {
         EngineError::Cancelled => EngineError::Cancelled.into(),
@@ -1484,7 +1487,12 @@ fn join_chunks(transcripts: Vec<Transcript>) -> (String, Option<String>) {
 
 /// The language every chunk's model reported, if they all agree.
 fn agreed_language(transcripts: &[Transcript]) -> Option<String> {
-    let mut detected = transcripts.iter().map(|t| t.language.clone());
+    agreed(transcripts.iter().map(|t| t.language.clone()))
+}
+
+/// The language every run detected, if they all agree; `None` if any run
+/// reported none or two differ.
+fn agreed(mut detected: impl Iterator<Item = Option<String>>) -> Option<String> {
     detected
         .next()
         .flatten()

@@ -1,9 +1,10 @@
 //! The local transcribe-cpp engine behind the backend interface (R4-53).
 //!
 //! A batch transcription asks [`TranscriptionBackend`] for text and passes
-//! only what the model's capabilities allow. This is the interface's only
-//! implementation in V1; there is no network code. The live (streaming)
-//! path does not go through it yet.
+//! only what the model's capabilities allow: a whole clip through
+//! [`LocalBatch`], a background job's chunks through [`LocalChunks`]. These
+//! are the interface's only implementations in V1; there is no network code.
+//! The live (streaming) path does not go through it yet.
 
 use std::cell::RefCell;
 
@@ -11,6 +12,8 @@ use shengxie_core::model_caps::ModelCaps;
 use shengxie_core::transcription_backend::{
     hotwords_for, BackendError, TranscriptionBackend, TranscriptionOutput, TranscriptionRequest,
 };
+
+use transcribe_cpp::RunOptions;
 
 use super::{BatchContext, RunOutcome, RunSetup, TranscriptionManager};
 use crate::engine_supervisor::{CancelMark, EngineError, LoadedInfo};
@@ -93,6 +96,58 @@ impl TranscriptionBackend for LocalBatch<'_> {
             text: outcome.text,
             detected_language: outcome.model_detected_language,
         })
+    }
+}
+
+/// The chunks of one background transcription on the loaded model. Each
+/// call is one chunk, run under a fresh cancel mark: a dictation's cancel
+/// stops only the chunk it caught, which the job may then try again.
+pub(super) struct LocalChunks<'a> {
+    manager: &'a TranscriptionManager,
+    caps: ModelCaps,
+    run_options: RunOptions,
+    applied_language_hint: Option<String>,
+    active_model: String,
+}
+
+impl<'a> LocalChunks<'a> {
+    pub(super) fn new(
+        manager: &'a TranscriptionManager,
+        active_model: &str,
+        info: &LoadedInfo,
+        setup: &RunSetup,
+    ) -> Self {
+        Self {
+            manager,
+            caps: loaded_caps(active_model, info),
+            run_options: setup.run_options.clone(),
+            applied_language_hint: setup.applied_language_hint.clone(),
+            active_model: active_model.to_string(),
+        }
+    }
+}
+
+impl TranscriptionBackend for LocalChunks<'_> {
+    fn caps(&self) -> &ModelCaps {
+        &self.caps
+    }
+
+    fn transcribe(
+        &self,
+        request: TranscriptionRequest,
+    ) -> Result<TranscriptionOutput, BackendError> {
+        debug_assert_eq!(request.language, self.applied_language_hint);
+        let mut run_options = self.run_options.clone();
+        // Same rule as a whole clip: hotwords only if the model takes them.
+        run_options.vocabulary = hotwords_for(&self.caps, &request.hotwords);
+        let mark = self.manager.engine.cancel_mark();
+        self.manager
+            .run_batch(mark, request.audio, &run_options, &self.active_model)
+            .map(|transcript| TranscriptionOutput {
+                text: transcript.text,
+                detected_language: transcript.language,
+            })
+            .map_err(from_engine)
     }
 }
 
