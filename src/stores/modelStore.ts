@@ -5,6 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 import { commands, type ModelInfo } from "@/bindings";
 import i18n from "@/i18n";
 import { notify, useNoticeStore } from "@/stores/noticeStore";
+import { isChecksumFailure } from "@/lib/models/downloadState";
 
 const downloadNoticeKey = (modelId: string) => `model-download:${modelId}`;
 
@@ -23,6 +24,8 @@ interface ModelsStore {
   currentModel: string;
   downloadingModels: Record<string, true>;
   verifyingModels: Record<string, true>;
+  /** Models whose last download failed its SHA-256 check. */
+  checksumFailedModels: Record<string, true>;
   downloadProgress: Record<string, DownloadProgress>;
   loading: boolean;
   error: string | null;
@@ -56,6 +59,7 @@ export const useModelStore = create<ModelsStore>()(
     currentModel: "",
     downloadingModels: {},
     verifyingModels: {},
+    checksumFailedModels: {},
     downloadProgress: {},
     loading: true,
     error: null,
@@ -158,6 +162,7 @@ export const useModelStore = create<ModelsStore>()(
         set({ error: null });
         set(
           produce((state) => {
+            delete state.checksumFailedModels[modelId];
             state.downloadingModels[modelId] = true;
             state.downloadProgress[modelId] = {
               model_id: modelId,
@@ -176,6 +181,8 @@ export const useModelStore = create<ModelsStore>()(
             produce((state) => {
               delete state.downloadingModels[modelId];
               delete state.downloadProgress[modelId];
+              if (isChecksumFailure(result.error))
+                state.checksumFailedModels[modelId] = true;
             }),
           );
         }
@@ -291,6 +298,8 @@ export const useModelStore = create<ModelsStore>()(
               delete state.downloadingModels[modelId];
               delete state.verifyingModels[modelId];
               delete state.downloadProgress[modelId];
+              if (isChecksumFailure(error))
+                state.checksumFailedModels[modelId] = true;
               state.error = error;
             }),
           );

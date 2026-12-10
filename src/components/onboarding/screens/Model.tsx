@@ -224,7 +224,11 @@ export const Model: React.FC<ModelProps> = ({
     if (s.state === "failed")
       return (
         <span className="mt-[10px] text-label text-warning">
-          {t("onboarding.download.failed")}
+          {t(
+            s.reason === "checksum"
+              ? "onboarding.download.checksumFailed"
+              : "onboarding.download.failed",
+          )}
         </span>
       );
     if (s.state !== "downloading" && s.state !== "checking") return null;

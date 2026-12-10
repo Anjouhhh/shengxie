@@ -19,6 +19,7 @@ export const useOnboardingModels = (languages: string[]) => {
     verifyingModels: useModelStore((s) => s.verifyingModels),
     downloadProgress: useModelStore((s) => s.downloadProgress),
   };
+  const checksumFailed = useModelStore((s) => s.checksumFailedModels);
   const download = useModelStore((s) => s.downloadModel);
   const failedId = useOnboardingStore((s) =>
     s.downloadFailed ? s.downloadId : null,
@@ -28,9 +29,10 @@ export const useOnboardingModels = (languages: string[]) => {
     const info = model && models.infoFor(model);
     if (!info) return { state: "none" };
     const s = downloadStateOf(sources, info.id);
-    return s.state === "none" && model.id === failedId
-      ? { state: "failed" }
-      : s;
+    if (s.state !== "none" || model.id !== failedId) return s;
+    return checksumFailed[info.id]
+      ? { state: "failed", reason: "checksum" }
+      : { state: "failed" };
   };
 
   /** Download a model; if it stops while it's still the pick, say so. */
@@ -48,5 +50,19 @@ export const useOnboardingModels = (languages: string[]) => {
     });
   };
 
-  return { ...models, downloadState, startDownload };
+  /** Stop a download in progress; Retry (or picking it again) restarts it. */
+  const cancelDownload = (model: CatalogModel) => {
+    const info = models.infoFor(model);
+    if (!info) return;
+    void useModelStore
+      .getState()
+      .cancelDownload(info.id)
+      .then((cancelled) => {
+        const onboarding = useOnboardingStore.getState();
+        if (cancelled && onboarding.downloadId === model.id)
+          onboarding.set({ downloadFailed: true });
+      });
+  };
+
+  return { ...models, downloadState, startDownload, cancelDownload };
 };
