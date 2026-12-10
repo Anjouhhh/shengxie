@@ -1,5 +1,6 @@
 use crate::actions::ACTION_MAP;
 use crate::managers::audio::AudioRecordingManager;
+use crate::managers::transcription::TranscriptionManager;
 use crate::settings::ShortcutActivation;
 use log::{debug, error, warn};
 use serde::{Deserialize, Serialize};
@@ -199,13 +200,17 @@ struct CoordinatorState {
     // Latched at Start and shared with the action so a recording started
     // behind another sentence never acquires a live stream of its own.
     queued_recording: bool,
+    cancel_key_armed: bool,
     cancel_key_down: bool,
+    unload_after_discard: bool,
     stage: Stage,
     hold: Option<Hold>,
     last_press: Option<Instant>,
     pending_release: Option<PendingRelease>,
     /// Tickets of stopped sentences not yet finished, oldest first.
     in_flight: Vec<u64>,
+    /// Older tickets may still be draining, but a full cancel already took effect.
+    cancelled_before: u64,
     /// The next ticket. Never reused, also across a panic reset, so a late
     /// finish from before the reset can't be taken for a newer sentence.
     next_ticket: u64,
@@ -219,12 +224,15 @@ impl CoordinatorState {
     fn starting_at(next_ticket: u64) -> Self {
         Self {
             queued_recording: false,
+            cancel_key_armed: false,
             cancel_key_down: false,
+            unload_after_discard: false,
             stage: Stage::Idle,
             hold: None,
             last_press: None,
             pending_release: None,
             in_flight: Vec::new(),
+            cancelled_before: next_ticket,
             next_ticket,
         }
     }
@@ -256,8 +264,7 @@ impl CoordinatorState {
         self.queued_recording = false;
         self.hold = None;
         self.stage = if self.in_flight.is_empty() {
-            // The dynamic shortcut can be removed before key-up arrives.
-            self.cancel_key_down = false;
+            self.disarm_cancel_key();
             Stage::Idle
         } else {
             Stage::Processing
@@ -427,16 +434,39 @@ impl CoordinatorState {
             let discard_only = source == CancelSource::Shortcut && self.queued_recording;
             self.settle();
             if discard_only {
+                // The earlier FinishGuard may have skipped unload while this
+                // take was still recording, even if its finish is already queued.
+                self.unload_after_discard = !self.in_flight.is_empty();
+                self.disarm_if_no_cancellable_work();
                 return CancelScope::QueuedRecording;
             }
         }
+        self.unload_after_discard = false;
+        self.cancelled_before = self.next_ticket;
+        self.disarm_cancel_key();
         CancelScope::All
     }
 
+    fn disarm_cancel_key(&mut self) {
+        // Unregistration can lose key-up; do not carry the latch into a new take.
+        self.cancel_key_armed = false;
+        self.cancel_key_down = false;
+    }
+
+    fn disarm_if_no_cancellable_work(&mut self) {
+        if !self
+            .in_flight
+            .iter()
+            .any(|&ticket| ticket >= self.cancelled_before)
+        {
+            self.disarm_cancel_key();
+        }
+    }
+
     fn on_cancel_key(&mut self, pressed: bool) -> bool {
-        // Registration is asynchronous: ignore late edges after draining, before
-        // they can leave a latch whose key-up may never be delivered.
-        if self.stage == Stage::Idle {
+        // Ignore late edges after full cancel or drain, while the backend
+        // finishes unregistering the shortcut asynchronously.
+        if !self.cancel_key_armed {
             return false;
         }
         // A repeated key-down must not first cancel B, then cancel A.
@@ -445,25 +475,37 @@ impl CoordinatorState {
     }
 
     /// One sentence's pipeline finished (inserted, or ended without text).
-    fn on_processing_finished(&mut self, ticket: u64) {
+    /// Returns true if a discarded recording deferred its unload until now.
+    fn on_processing_finished(&mut self, ticket: u64) -> bool {
         // Only a sentence the coordinator is waiting on counts. After a
         // panicked stop the state was reset; a late finish from before it
         // must not end a newer recording or processing stage (#2408).
         let Some(position) = self.in_flight.iter().position(|t| *t == ticket) else {
             debug!("Ignoring pipeline finish for unknown ticket {ticket}");
-            return;
+            return false;
         };
         self.in_flight.remove(position);
-        if self.stage == Stage::Processing && self.in_flight.is_empty() {
-            self.settle();
+        if self.stage == Stage::Processing {
+            if self.in_flight.is_empty() {
+                self.settle();
+                return std::mem::take(&mut self.unload_after_discard);
+            }
+            self.disarm_if_no_cancellable_work();
         }
+        false
     }
 
     /// Reconcile the optimistic `Stage::Recording` after the executor reports
     /// whether recording actually began (microphone access can be denied).
     fn on_start_result(&mut self, binding_id: &str, started: bool) {
-        if !started && matches!(&self.stage, Stage::Recording(id) if id == binding_id) {
-            self.settle();
+        if matches!(&self.stage, Stage::Recording(id) if id == binding_id) {
+            if started {
+                self.cancel_key_armed = true;
+                // The new take now owns the model's recording lifecycle.
+                self.unload_after_discard = false;
+            } else {
+                self.settle();
+            }
         }
     }
 
@@ -564,10 +606,16 @@ impl TranscriptionCoordinator {
                             }
                         }
                         Command::ProcessingFinished { ticket } => {
-                            let was_busy = state.stage != Stage::Idle;
-                            state.on_processing_finished(ticket);
-                            if was_busy && state.stage == Stage::Idle {
-                                crate::shortcut::unregister_cancel_shortcut(&app);
+                            let was_armed = state.cancel_key_armed;
+                            let unload = state.on_processing_finished(ticket);
+                            if was_armed && !state.cancel_key_armed {
+                                unregister_cancel_after_dictation(&app);
+                            }
+                            if unload {
+                                app.state::<Arc<TranscriptionManager>>()
+                                    .maybe_unload_immediately(
+                                        "discarded queued recording after drain",
+                                    );
                             }
                         }
                     }
@@ -750,18 +798,29 @@ impl CancelScope {
     }
 }
 
+fn unregister_cancel_after_dictation(app: &AppHandle) {
+    // Do not let a shortcut backend panic skip actual capture/decode cleanup.
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::shortcut::unregister_cancel_shortcut(app);
+    })) {
+        error!(
+            "Cancel shortcut cleanup panicked: {}",
+            panic_message(&*payload)
+        );
+    }
+}
+
 fn cancel(app: &AppHandle, state: &mut CoordinatorState, source: CancelSource) {
     let was_busy = state.stage != Stage::Idle;
     let scope = state.on_cancel(source);
     let still_processing = state.stage == Stage::Processing;
-    // Keep the registration (and the key latch) until the pipeline drains,
-    // including after a full cancel. Otherwise repeats can cancel twice, and
-    // unregistration can lose the key-up before the drain has finished.
-    // Do not let UI cleanup panics kill the coordinator or skip unregistering.
+    // A full cancel disables Esc even if cancelled work has yet to drain.
+    // After a scoped discard it stays armed only for any surviving sentence.
+    if !state.cancel_key_armed {
+        unregister_cancel_after_dictation(app);
+    }
+    // Do not let UI cleanup panics kill the coordinator.
     if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if !still_processing {
-            crate::shortcut::unregister_cancel_shortcut(app);
-        }
         scope.apply(
             || crate::utils::discard_queued_recording(app, still_processing),
             || crate::utils::cancel_all_dictation_work(app),
@@ -1565,6 +1624,7 @@ mod tests {
             matches!(start, Some(Effect::Start { .. })),
             "the press must open the microphone at once, got {start:?}"
         );
+        state.on_start_result(BINDING, true);
         assert!(state.on_input(ptt_input(false), pressed + held).is_none());
         state.on_grace_expired()
     }
@@ -1820,8 +1880,12 @@ mod tests {
         assert_eq!(state.stage, Stage::Processing);
         assert_eq!(state.in_flight, vec![first]);
 
-        state.on_processing_finished(first);
+        assert!(
+            state.on_processing_finished(first),
+            "discard defers cleanup until A ends"
+        );
         assert_eq!(state.stage, Stage::Idle);
+        assert!(!state.on_processing_finished(first), "no duplicate unload");
     }
 
     #[test]
@@ -1848,6 +1912,10 @@ mod tests {
             || cancel_generation.set(cancel_generation.get() + 1),
         );
         assert!(b_discarded.get());
+        assert!(
+            state.cancel_key_armed,
+            "the earlier sentence is still cancellable"
+        );
         assert!(!state.on_cancel_key(true), "holding Esc cannot cancel A");
         assert!(!state.on_cancel_key(false));
         assert!(state.on_input(ptt_input(false), now + ms(700)).is_none());
@@ -1946,8 +2014,39 @@ mod tests {
             state.on_input(ptt_input(true), now + ms(700)),
             Some(Effect::Start { .. })
         ));
+        state.on_start_result(BINDING, true);
         assert!(state.on_cancel_key(true));
         assert_eq!(state.on_cancel(CancelSource::Shortcut), CancelScope::All);
+    }
+
+    #[test]
+    fn full_cancel_disarms_escape_while_draining_until_a_recording_starts() {
+        let mut state = CoordinatorState::new();
+        let now = Instant::now();
+        let _a = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+        assert!(state.on_cancel_key(true));
+        assert_eq!(state.on_cancel(CancelSource::Shortcut), CancelScope::All);
+        assert_eq!(state.stage, Stage::Processing);
+        assert!(!state.cancel_key_armed);
+        assert!(!state.on_cancel_key(false));
+        assert!(
+            !state.on_cancel_key(true),
+            "ignore even a fresh press while disarmed"
+        );
+        assert!(matches!(
+            state.on_input(ptt_input(true), now + ms(700)),
+            Some(Effect::Start { .. })
+        ));
+        state.on_start_result(BINDING, true);
+        assert!(state.on_cancel_key(true));
+        assert_eq!(
+            state.on_cancel(CancelSource::Shortcut),
+            CancelScope::QueuedRecording
+        );
+        assert!(
+            !state.cancel_key_armed,
+            "only the previously cancelled ticket remains"
+        );
     }
 
     #[test]
