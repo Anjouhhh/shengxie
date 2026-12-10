@@ -896,6 +896,7 @@ mod tests {
             match effect {
                 Some(Effect::Start { .. }) => starts += 1,
                 Some(Effect::Stop { .. }) => stops += 1,
+                Some(Effect::RefuseBusy { .. }) => panic!("nothing is processing here"),
                 None => {}
             }
         }
@@ -1936,7 +1937,11 @@ mod tests {
         }
 
         fn route(recorded: &Recorded, cancelled: bool) -> AfterStop {
-            after_stop(cancelled, Some(recorded.samples.as_slice()), &recorded.stats)
+            after_stop(
+                cancelled,
+                Some(recorded.samples.as_slice()),
+                &recorded.stats,
+            )
         }
 
         /// The coordinator side of a rejected sentence: its pipeline ends

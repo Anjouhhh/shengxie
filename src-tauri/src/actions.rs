@@ -694,7 +694,10 @@ impl ShortcutAction for TranscribeAction {
         // pill instead of an oversized transparent live window.
         let overlay_started = Instant::now();
         match settings.overlay_style {
-            OverlayStyle::Live if model_supports_streaming => utils::show_streaming_overlay(app),
+            // A queued recording has no live decode to show.
+            OverlayStyle::Live if model_supports_streaming && !queued => {
+                utils::show_streaming_overlay(app)
+            }
             OverlayStyle::Live | OverlayStyle::Minimal => show_recording_overlay(app),
             OverlayStyle::None => {} // show_overlay_state no-ops on None anyway
         }
@@ -811,6 +814,13 @@ impl ShortcutAction for TranscribeAction {
         let tm = Arc::clone(&app.state::<Arc<TranscriptionManager>>());
         let hm = Arc::clone(&app.state::<Arc<HistoryManager>>());
 
+        // The overlay and tray belong to this sentence until a newer
+        // recording starts.
+        let session = RECORDING_SESSION.load(Ordering::SeqCst);
+        // Whether the live decode running, if any, is this sentence's own
+        // (a queued sentence has none; the running one is the earlier one's).
+        let owns_stream = LIVE_DECODE_SESSION.load(Ordering::SeqCst) == session;
+
         set_tray_state(app, TrayIconState::Transcribing);
         // Stop should give immediate visual feedback. Live streaming can keep
         // the larger panel, but it still switches from listening to a working
@@ -819,7 +829,8 @@ impl ShortcutAction for TranscribeAction {
         let style = get_settings(app).overlay_style;
         // Capture this before finalizing the stream so every later working state
         // targets the same overlay that was shown for this transcription.
-        let use_streaming_overlay = should_use_streaming_overlay(style, tm.is_streaming());
+        let use_streaming_overlay =
+            should_use_streaming_overlay(style, owns_stream && tm.is_streaming());
         if use_streaming_overlay {
             tm.emit_stream_working(StreamWorkKind::Transcribing);
         } else {
@@ -840,11 +851,6 @@ impl ShortcutAction for TranscribeAction {
         if turn.is_none() {
             warn!("Stop for '{binding_id}' has no turn; it will not wait for earlier sentences");
         }
-        // The overlay and tray belong to this sentence until a newer
-        // recording starts.
-        let session = RECORDING_SESSION.load(Ordering::SeqCst);
-        // Whether the live decode running, if any, is this sentence's own.
-        let owns_stream = LIVE_DECODE_SESSION.load(Ordering::SeqCst) == session;
 
         // Collect the recording here, before returning to the coordinator, so
         // a sentence started right after this one finds the recorder idle and
@@ -852,6 +858,12 @@ impl ShortcutAction for TranscribeAction {
         // coordinator for the user's extra recording buffer, if set.
         let stop_recording_time = Instant::now();
         let stopped = rm.stop_recording(&binding_id, cancel_generation);
+        if owns_stream {
+            // Every frame of this recording has been fed (the recorder has
+            // stopped); anything recorded from here on belongs to the next
+            // sentence and must not reach this one's live decode.
+            tm.seal_live_feed();
+        }
         // Read now: the next recording replaces them when it stops.
         let input_silent = rm.last_input_silent();
         let capture_stats = rm.last_capture_stats();
@@ -915,7 +927,7 @@ impl ShortcutAction for TranscribeAction {
                 } else {
                     // Save WAV concurrently with transcription
                     let sample_count = samples.len();
-                    let file_name = format!("handy-{}.wav", chrono::Utc::now().timestamp());
+                    let file_name = format!("handy-{}.wav", chrono::Utc::now().timestamp_millis());
                     let wav_path = hm.recordings_dir().join(&file_name);
                     let wav_path_for_verify = wav_path.clone();
                     let samples_for_wav = samples.clone();
@@ -971,7 +983,7 @@ impl ShortcutAction for TranscribeAction {
                                 utils::redact_text(&transcription)
                             );
 
-                            if post_process {
+                            if post_process && owns_ui(session) {
                                 if use_streaming_overlay {
                                     tm.emit_stream_working(StreamWorkKind::Polishing);
                                 } else {

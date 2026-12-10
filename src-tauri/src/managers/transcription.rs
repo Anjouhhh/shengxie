@@ -137,6 +137,10 @@ pub struct StreamRouter {
     /// True while a stream is pending or active (channel is open). The audio
     /// callback checks this first to avoid the mutex lock when no stream runs.
     open: Arc<AtomicBool>,
+    /// Set when the recording feeding the stream has stopped, before its
+    /// finalize takes the route: frames of a recording started meanwhile
+    /// (RAK-16) must not reach the earlier sentence's decode.
+    sealed: AtomicBool,
 }
 
 /// One streaming worker's command channel.
@@ -152,6 +156,7 @@ impl StreamRouter {
         Self {
             route: Mutex::new(None),
             open: Arc::new(AtomicBool::new(false)),
+            sealed: AtomicBool::new(false),
         }
     }
 
@@ -165,6 +170,7 @@ impl StreamRouter {
             tx,
             cancelled: Arc::clone(&cancelled),
         });
+        self.sealed.store(false, Ordering::SeqCst);
         self.open.store(true, Ordering::Relaxed);
         (rx, cancelled)
     }
@@ -186,12 +192,18 @@ impl StreamRouter {
     /// Forward a 16 kHz frame to the active streaming worker. Cheap no-op (a
     /// single relaxed atomic load) when no stream is pending.
     pub fn feed(&self, frame: &[f32]) {
-        if !self.open.load(Ordering::Relaxed) {
+        if !self.open.load(Ordering::Relaxed) || self.sealed.load(Ordering::SeqCst) {
             return;
         }
         if let Some(route) = self.route.lock().unwrap().as_ref() {
             let _ = route.tx.send(StreamCmd::Feed(frame.to_vec()));
         }
+    }
+
+    /// Stop forwarding frames to the current stream; its finalize or cancel
+    /// still takes the route as before.
+    fn seal(&self) {
+        self.sealed.store(true, Ordering::SeqCst);
     }
 
     /// Whether a stream is pending or active.
@@ -970,6 +982,13 @@ impl TranscriptionManager {
             Ok(Err(e)) => Err(e.into()),
             Err(_) => Ok(None),
         }
+    }
+
+    /// The recording feeding the live decode has stopped: frames recorded
+    /// after this point (a sentence started while this one is processing,
+    /// RAK-16) never reach it. Its finalize or cancel follows as usual.
+    pub fn seal_live_feed(&self) {
+        self.router.seal();
     }
 
     /// Abandon any live decode without producing text (e.g. on cancel). A
