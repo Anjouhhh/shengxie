@@ -149,8 +149,8 @@ fn main() {
         false,
     );
     escape(false);
-    // Modifiers are read from system key state, so Shift is honored here too.
-    // The downstream detector only matches bare Esc; it cannot prove delivery.
+    // Shift edges are tracked too. The downstream detector only matches bare
+    // Esc; it cannot prove that a modified Esc reached the foreground.
     press(VK_LSHIFT.0, true);
     escape(true);
     check("Shift+Escape is not bare Escape", false, false);
@@ -158,4 +158,24 @@ fn main() {
     press(VK_LSHIFT.0, false);
     escape(true);
     check("bare Escape after Shift release cancels", true, false);
+    escape(false);
+
+    // Stand-in for a modifier release lost to the secure desktop or an
+    // elevated window: a modifier seen down before arming is forgotten, so it
+    // cannot block bare Esc in a later recording. (Trade-off: a modifier that
+    // is genuinely held across arming is also forgotten.)
+    REQUESTED.store(false, Ordering::SeqCst);
+    hook.set_armed(false);
+    press(VK_LSHIFT.0, true);
+    thread::sleep(WAIT);
+    hook.set_armed(true);
+    REQUESTED.store(true, Ordering::SeqCst);
+    escape(true);
+    check(
+        "modifier state from before arming is forgotten",
+        true,
+        false,
+    );
+    escape(false);
+    press(VK_LSHIFT.0, false);
 }
