@@ -119,6 +119,20 @@ pub fn register_shortcut(app: &AppHandle, binding: ShortcutBinding) -> Result<()
                     "tauri global-shortcut event: binding={}, shortcut={}, state={:?}",
                     binding_id_for_closure, shortcut_string, event.state
                 );
+                #[cfg(windows)]
+                if binding_id_for_closure == "cancel" {
+                    // The Windows registration already reports one press per hold.
+                    // Do not latch on the plugin's polled (possibly late) key-up.
+                    if is_pressed {
+                        use tauri::Manager;
+                        if let Some(coordinator) =
+                            app_handle.try_state::<crate::TranscriptionCoordinator>()
+                        {
+                            coordinator.send_non_repeating_cancel_press();
+                        }
+                    }
+                    return;
+                }
                 handle_shortcut_event(
                     app_handle,
                     &binding_id_for_closure,

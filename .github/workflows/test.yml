@@ -7,12 +7,14 @@ on:
       - "src-tauri/**"
       - "crates/shengxie-core/**"
       - "src/**"
+      - "qa/windows/esc-reregistration.ps1"
       - ".github/workflows/test.yml"
   pull_request:
     paths:
       - "src-tauri/**"
       - "crates/shengxie-core/**"
       - "src/**"
+      - "qa/windows/esc-reregistration.ps1"
       - ".github/workflows/test.yml"
 
 concurrency:
@@ -44,6 +46,15 @@ jobs:
       - name: Test pure Rust policies
         working-directory: crates/shengxie-core
         run: cargo test --locked
+
+  windows-escape:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - name: Test Escape across real Windows hotkey registrations with injected input
+        shell: pwsh
+        run: ./qa/windows/esc-reregistration.ps1
 
   rust-tests:
     runs-on: ubuntu-24.04

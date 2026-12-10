@@ -64,10 +64,31 @@ pub fn init_shortcuts(app: &AppHandle) {
 /// Written synchronously by the coordinator lifecycle, so it always holds the latest request.
 static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-/// Whether the cancel shortcut is actually registered with the backend.
+/// The exact backend and binding to remove, even if settings changed in the meantime.
 /// The lock also serializes reconciliation passes.
 #[cfg(not(target_os = "linux"))]
-static CANCEL_REGISTERED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+static CANCEL_REGISTERED: std::sync::Mutex<Option<(KeyboardImplementation, ShortcutBinding)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(any(windows, test))]
+fn windows_cancel_backend(
+    implementation: KeyboardImplementation,
+    binding: &str,
+) -> KeyboardImplementation {
+    if implementation == KeyboardImplementation::HandyKeys
+        && matches!(
+            binding.trim().to_ascii_lowercase().as_str(),
+            "escape" | "esc"
+        )
+    {
+        // global-hotkey (the Tauri plugin's Windows backend) registers with
+        // MOD_NOREPEAT. The OS, not the lifetime of a HandyKeys HotkeyId,
+        // owns key-repeat suppression across unregister/register.
+        KeyboardImplementation::Tauri
+    } else {
+        implementation
+    }
+}
 
 /// Register the cancel shortcut (called when recording starts)
 pub fn register_cancel_shortcut(app: &AppHandle) {
@@ -111,24 +132,49 @@ fn reconcile_cancel_shortcut(app: &AppHandle) {
     {
         let mut registered = CANCEL_REGISTERED.lock().unwrap_or_else(|e| e.into_inner());
         let requested = CANCEL_REQUESTED.load(Ordering::SeqCst);
-        if requested == *registered {
-            return;
-        }
-
-        let Some(cancel_binding) = get_settings(app).bindings.get("cancel").cloned() else {
-            return;
-        };
-
-        if requested {
-            match register_shortcut(app, cancel_binding) {
-                Ok(()) => *registered = true,
-                Err(e) => error!("Failed to register cancel shortcut: {}", e),
+        match (requested, registered.as_ref()) {
+            (true, None) => {
+                let settings = get_settings(app);
+                let Some(binding) = settings.bindings.get("cancel").cloned() else {
+                    return;
+                };
+                #[cfg(windows)]
+                let implementation = windows_cancel_backend(
+                    settings.keyboard_implementation,
+                    &binding.current_binding,
+                );
+                #[cfg(not(windows))]
+                let implementation = settings.keyboard_implementation;
+                let result = match implementation {
+                    KeyboardImplementation::Tauri => {
+                        tauri_impl::register_shortcut(app, binding.clone())
+                    }
+                    KeyboardImplementation::HandyKeys => {
+                        handy_keys::register_shortcut(app, binding.clone())
+                    }
+                    KeyboardImplementation::None => return,
+                };
+                match result {
+                    Ok(()) => *registered = Some((implementation, binding)),
+                    Err(e) => error!("Failed to register cancel shortcut: {e}"),
+                }
             }
-        } else {
-            match unregister_shortcut(app, cancel_binding) {
-                Ok(()) => *registered = false,
-                Err(e) => error!("Failed to unregister cancel shortcut: {}", e),
+            (false, Some((implementation, binding))) => {
+                let result = match implementation {
+                    KeyboardImplementation::Tauri => {
+                        tauri_impl::unregister_shortcut(app, binding.clone())
+                    }
+                    KeyboardImplementation::HandyKeys => {
+                        handy_keys::unregister_shortcut(app, binding.clone())
+                    }
+                    KeyboardImplementation::None => Ok(()),
+                };
+                match result {
+                    Ok(()) => *registered = None,
+                    Err(e) => error!("Failed to unregister cancel shortcut: {e}"),
+                }
             }
+            _ => {}
         }
     }
 }
@@ -1584,5 +1630,32 @@ mod tests {
             assert!(key.parse::<Shortcut>().is_ok(), "Tauri rejected {key}");
             assert!(key.parse::<Hotkey>().is_ok(), "HandyKeys rejected {key}");
         }
+    }
+}
+
+#[cfg(test)]
+mod cancel_backend_tests {
+    use super::*;
+
+    #[test]
+    fn bare_escape_uses_windows_no_repeat_not_a_handy_keys_registration_id() {
+        for escape in ["escape", "Esc"] {
+            assert_eq!(
+                windows_cancel_backend(KeyboardImplementation::HandyKeys, escape),
+                KeyboardImplementation::Tauri
+            );
+            assert_eq!(
+                windows_cancel_backend(KeyboardImplementation::Tauri, escape),
+                KeyboardImplementation::Tauri
+            );
+            assert_eq!(
+                windows_cancel_backend(KeyboardImplementation::None, escape),
+                KeyboardImplementation::None
+            );
+        }
+        assert_eq!(
+            windows_cancel_backend(KeyboardImplementation::HandyKeys, "ctrl_right+escape"),
+            KeyboardImplementation::HandyKeys
+        );
     }
 }

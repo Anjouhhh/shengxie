@@ -143,8 +143,14 @@ enum Effect {
 enum Command {
     Input(InputEvent),
     Cancel,
-    CancelShortcut { pressed: bool },
-    ProcessingFinished { ticket: u64 },
+    CancelShortcut {
+        pressed: bool,
+    },
+    #[cfg(windows)]
+    NonRepeatingCancelPress,
+    ProcessingFinished {
+        ticket: u64,
+    },
 }
 
 /// Decide whether a key-up should be deferred (so auto-repeat can cancel it)
@@ -463,6 +469,11 @@ impl CoordinatorState {
         }
     }
 
+    #[cfg(any(windows, test))]
+    fn accepts_non_repeating_cancel_press(&self) -> bool {
+        self.cancel_key_armed
+    }
+
     fn on_cancel_key(&mut self, pressed: bool) -> bool {
         // Ignore late edges after full cancel or drain, while the backend
         // finishes unregistering the shortcut asynchronously.
@@ -605,6 +616,12 @@ impl TranscriptionCoordinator {
                                 cancel(&app, &mut state, CancelSource::Shortcut);
                             }
                         }
+                        #[cfg(windows)]
+                        Command::NonRepeatingCancelPress => {
+                            if state.accepts_non_repeating_cancel_press() {
+                                cancel(&app, &mut state, CancelSource::Shortcut);
+                            }
+                        }
                         Command::ProcessingFinished { ticket } => {
                             let was_armed = state.cancel_key_armed;
                             let unload = state.on_processing_finished(ticket);
@@ -698,6 +715,11 @@ impl TranscriptionCoordinator {
 
     pub fn send_cancel_key(&self, pressed: bool) {
         self.send_cancel_command(Command::CancelShortcut { pressed });
+    }
+
+    #[cfg(windows)]
+    pub fn send_non_repeating_cancel_press(&self) {
+        self.send_cancel_command(Command::NonRepeatingCancelPress);
     }
 
     fn send_cancel_command(&self, command: Command) {
@@ -2017,6 +2039,38 @@ mod tests {
         state.on_start_result(BINDING, true);
         assert!(state.on_cancel_key(true));
         assert_eq!(state.on_cancel(CancelSource::Shortcut), CancelScope::All);
+    }
+
+    #[test]
+    fn windows_cancel_presses_need_no_release_message_between_dictations() {
+        let mut state = CoordinatorState::new();
+        let now = Instant::now();
+        let a = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+        assert!(matches!(
+            state.on_input(ptt_input(true), now + ms(600)),
+            Some(Effect::Start { .. })
+        ));
+        state.on_start_result(BINDING, true);
+        assert!(state.accepts_non_repeating_cancel_press());
+        assert_eq!(
+            state.on_cancel(CancelSource::Shortcut),
+            CancelScope::QueuedRecording
+        );
+        assert_eq!(state.in_flight, [a]);
+        state.on_processing_finished(a);
+        assert_eq!(state.stage, Stage::Idle);
+        assert!(!state.accepts_non_repeating_cancel_press());
+
+        // The Windows smoke probe covers which physical edges produce a press
+        // across real unregister/register. No release message reaches this layer.
+        assert!(matches!(
+            state.on_input(ptt_input(true), now + ms(700)),
+            Some(Effect::Start { .. })
+        ));
+        state.on_start_result(BINDING, true);
+        assert!(state.accepts_non_repeating_cancel_press());
+        assert_eq!(state.on_cancel(CancelSource::Shortcut), CancelScope::All);
+        assert_eq!(state.stage, Stage::Idle);
     }
 
     #[test]
