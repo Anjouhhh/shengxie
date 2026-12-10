@@ -1,6 +1,7 @@
 import React, { useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { DoneMark } from "@/components/shared/DoneMark";
+import { TextLink } from "@/components/ui/TextLink";
 import { ProgressRing } from "@/components/shared/ProgressRing";
 import { BYTES_PER_MB, formatModelSize } from "@/lib/utils/format";
 import { useOnboardingStore } from "./onboardingStore";
@@ -93,8 +94,13 @@ export const DownloadStatus: React.FC<{
           !
         </span>
       );
-      one = t("onboarding.download.stopped", { name });
-      two = t("onboarding.download.retryDetail");
+      if (d.reason === "checksum") {
+        one = t("onboarding.download.checksumFailed");
+        two = t("onboarding.download.checksumDetail", { name });
+      } else {
+        one = t("onboarding.download.stopped", { name });
+        two = t("onboarding.download.retryDetail");
+      }
       tone = "text-warning";
       break;
     default:
@@ -119,6 +125,15 @@ export const DownloadStatus: React.FC<{
           </div>
         )}
       </div>
+      {d.state === "downloading" && (
+        <TextLink
+          className="shrink-0"
+          data-testid="download-cancel"
+          onClick={() => models.cancelDownload(model)}
+        >
+          {t("onboarding.download.cancel")}
+        </TextLink>
+      )}
     </div>
   );
 };

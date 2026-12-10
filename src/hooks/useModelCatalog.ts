@@ -5,6 +5,7 @@ import {
   CURATED_ASR,
   groupModels,
   picksFor,
+  withRecommendedPick,
   type CatalogModel,
 } from "@/lib/models/catalog";
 import { makeGrading } from "@/lib/models/grading";
@@ -43,9 +44,22 @@ export const useModelCatalog = (languages: string[]) => {
     [langsKey],
   );
 
+  // The backend marks the single recommended artifact from the product
+  // overlay. Upstream scores still power the comparison table, not preselect.
+  const recommended = offered.find(
+    (model) => infoByRepo.get(model.repository)?.is_recommended,
+  );
+
+  // The package's picks can name only models Shengxie doesn't offer (for
+  // Chinese and English together it suggests none of them), so the overlay's
+  // recommended model is always the main pick.
   const picks = useMemo(
-    () => picksFor(langs, (m) => infoByRepo.has(m.repository)),
-    [langs, infoByRepo],
+    () =>
+      withRecommendedPick(
+        picksFor(langs, (m) => infoByRepo.has(m.repository)),
+        recommended,
+      ),
+    [langs, infoByRepo, recommended],
   );
 
   const groups = useMemo(
@@ -62,5 +76,14 @@ export const useModelCatalog = (languages: string[]) => {
   const catalogFor = (infoId: string): CatalogModel | undefined =>
     offered.find((m) => infoByRepo.get(m.repository)?.id === infoId);
 
-  return { tier, offered, picks, groups, grading, infoFor, catalogFor };
+  return {
+    tier,
+    offered,
+    picks,
+    groups,
+    grading,
+    recommended,
+    infoFor,
+    catalogFor,
+  };
 };

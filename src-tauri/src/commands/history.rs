@@ -124,6 +124,7 @@ pub async fn update_recording_retention_period(
         "never" => RecordingRetentionPeriod::Never,
         "preserve_limit" => RecordingRetentionPeriod::PreserveLimit,
         "days3" => RecordingRetentionPeriod::Days3,
+        "days7" => RecordingRetentionPeriod::Days7,
         "weeks2" => RecordingRetentionPeriod::Weeks2,
         "months3" => RecordingRetentionPeriod::Months3,
         _ => return Err(format!("Invalid retention period: {}", period)),

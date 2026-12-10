@@ -17,6 +17,11 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use tauri::Emitter;
 
+/// Start of the error a SHA-256 mismatch returns. The frontend shows
+/// "verification failed, download again" when a download error contains it
+/// (`isChecksumFailure` in `src/lib/models/downloadState.ts`).
+pub(crate) const CHECKSUM_FAILED: &str = "Download verification failed";
+
 /// Bound on connection setup for direct HTTP downloads (mirror + URL models).
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -121,7 +126,7 @@ impl ModelManager {
                 );
                 let _ = fs::remove_file(path);
                 Err(anyhow::anyhow!(
-                    "Download verification failed for model {}: file is corrupt. Please retry.",
+                    "{CHECKSUM_FAILED} for model {}: file is corrupt. Please retry.",
                     model_id
                 ))
             }

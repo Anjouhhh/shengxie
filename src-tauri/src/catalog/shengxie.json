@@ -1,0 +1,40 @@
+{
+  "models": [
+    {
+      "id": "SenseVoiceSmall",
+      "rank": 1,
+      "recommended": true,
+      "gpuRecommended": false,
+      "vocabulary": false,
+      "hotwordVerified": false,
+      "attribution": {
+        "license": "FunASR MODEL_LICENSE v1.1",
+        "credit": "FunAudioLLM / Alibaba Group; GGUF: handy-computer"
+      }
+    },
+    {
+      "id": "Fun-ASR-Nano-2512",
+      "rank": 2,
+      "recommended": false,
+      "gpuRecommended": false,
+      "vocabulary": true,
+      "hotwordVerified": false,
+      "attribution": {
+        "license": "FunASR MODEL_LICENSE v1.1 (GGUF); Apache-2.0 (upstream and language detector)",
+        "credit": "FunAudioLLM / Alibaba Group; GGUF: handy-computer; language detector: VoxLingua107 ECAPA"
+      }
+    },
+    {
+      "id": "Qwen3-ASR-0.6B",
+      "rank": 3,
+      "recommended": false,
+      "gpuRecommended": true,
+      "vocabulary": true,
+      "hotwordVerified": false,
+      "attribution": {
+        "license": "Apache-2.0",
+        "credit": "Qwen team / Alibaba Group; GGUF: handy-computer"
+      }
+    }
+  ]
+}

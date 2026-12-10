@@ -5,15 +5,46 @@ on:
     branches: [main]
     paths:
       - "src-tauri/**"
+      - "crates/shengxie-core/**"
+      - "src/**"
+      - ".github/workflows/test.yml"
   pull_request:
     paths:
       - "src-tauri/**"
+      - "crates/shengxie-core/**"
+      - "src/**"
+      - ".github/workflows/test.yml"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
+  shengxie-core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check model ID literals and app-side hotkey state
+        shell: bash
+        run: |
+          # git grep, not rg: ripgrep is not on the hosted ubuntu-24.04 image.
+          no_matches() {
+            local result=0
+            git grep -nE "$@" || result=$?
+            if [[ "$result" != 1 ]]; then
+              echo "Expected no matches (git grep returned $result): $*" >&2
+              return 1
+            fi
+          }
+          no_matches '"(SenseVoiceSmall|Fun-ASR-Nano-2512|Qwen3-ASR-0\.6B)"' -- src-tauri/src crates src \
+            ':(exclude,glob)**/catalog/*.json' ':(exclude,glob)**/tests/fixtures/*.json'
+          no_matches 'GetAsyncKeyState' -- src-tauri/src crates
+
+      - name: Test pure Rust policies
+        working-directory: crates/shengxie-core
+        run: cargo test --locked
+
   rust-tests:
     runs-on: ubuntu-24.04
     # A stalled apt mirror once held this job for 50+ minutes with no output

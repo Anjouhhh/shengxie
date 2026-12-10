@@ -7,8 +7,7 @@
 //! the curated subset. It is compiled into the binary so Handy ships a
 //! complete model list with zero network access.
 //!
-//! Every supported transcription model is offered for download and mirrored
-//! at the package's default quant, independently of recommendation ranking.
+//! Shengxie offers the models in its overlay at the package's default quant.
 //!
 //! Each entry is normalised into a [`ModelDescriptor`] — the same source-agnostic
 //! shape every other producer (HF discovery, on-disk scans, the legacy table)
@@ -21,6 +20,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use once_cell::sync::Lazy;
 use serde::Deserialize;
+use shengxie_core::model_caps::{EntryDescription, ModelCaps, Overlay, OverlayEntry};
 
 use crate::managers::model::{default_quant_file, ModelDescriptor, ModelSource, QuantFile};
 use crate::managers::model_capabilities::{CapabilityProbe, Compatibility};
@@ -35,22 +35,9 @@ const SCHEMA: u32 = 2;
 /// `scripts/mirror_models.py` populates it from this catalog.
 const MIRRORS: &[&str] = &["https://blob.handy.computer"];
 
-/// Handy's list order and onboarding set, keyed by catalog id. Kept from the
-/// previous generator until onboarding moves to the package's recommendations.
-/// `(id, rank, recommended)`: rank is the editorial sort position (lower =
-/// higher); recommended is the small badged onboarding subset.
-const HANDY_RANKING: &[(&str, u32, bool)] = &[
-    ("parakeet-unified-en-0.6b", 1, true),
-    ("nemotron-3.5-asr-streaming-0.6b", 2, true),
-    ("canary-180m-flash", 3, true),
-    ("cohere-transcribe-03-2026", 4, true),
-    ("whisper-medium", 5, true),
-    ("Voxtral-Mini-4B-Realtime-2602", 6, false),
-    ("parakeet-tdt-0.6b-v3", 7, false),
-    ("parakeet-tdt-0.6b-v2", 8, false),
-    ("Qwen3-ASR-0.6B", 9, false),
-    ("Fun-ASR-MLT-Nano-2512", 10, false),
-];
+static OVERLAY: Lazy<Overlay> = Lazy::new(|| {
+    Overlay::parse(include_str!("shengxie.json")).expect("bundled Shengxie overlay is valid")
+});
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -88,6 +75,8 @@ struct CatalogModel {
     family: String,
     languages: Vec<String>,
     capabilities: CatalogCaps,
+    max_audio_seconds: Option<f64>,
+    long_form_strategy: Option<String>,
     /// Key of the default file in `files`.
     quant: String,
     /// `asr`, `langid`, `vad` or `diarize`; only `asr` models transcribe.
@@ -254,8 +243,9 @@ fn generated_description(model: &CatalogModel) -> String {
     }
 }
 
-impl From<&CatalogModel> for ModelDescriptor {
-    fn from(m: &CatalogModel) -> Self {
+impl CatalogModel {
+    fn descriptor(&self, entry: &OverlayEntry) -> ModelDescriptor {
+        let m = self;
         // The default download file. Its name is folded into the id so a catalog
         // entry collides (dedups) with the very same file later discovered in
         // the HF cache — both compute `"{repo_id}/{filename}"`.
@@ -263,7 +253,6 @@ impl From<&CatalogModel> for ModelDescriptor {
         let default_filename = default_quant_file(&files, Some(&m.quant))
             .map(|f| f.filename.clone())
             .unwrap_or_default();
-        let ranking = HANDY_RANKING.iter().find(|(id, _, _)| *id == m.id);
         let results = ROOT.results.get(&m.id);
 
         ModelDescriptor {
@@ -295,8 +284,8 @@ impl From<&CatalogModel> for ModelDescriptor {
             // ModelInfo / the UI bars use 0.0–1.0.
             speed_score: speed_score(results) / 100.0,
             accuracy_score: accuracy_score(m, results) / 100.0,
-            recommended_rank: ranking.map(|(_, rank, _)| *rank),
-            recommended: ranking.is_some_and(|(_, _, recommended)| *recommended),
+            recommended_rank: Some(entry.rank),
+            recommended: entry.recommended,
         }
     }
 }
@@ -333,16 +322,166 @@ pub fn offers_language(identity: &str) -> bool {
     LANGUAGES.contains(identity)
 }
 
-/// Every transcription model Handy can download, normalised into descriptors.
+/// One row per overlay entry. A local entry names a downloadable ASR model in
+/// the bundled upstream catalog, which describes it. A network entry (R4-53;
+/// none in V1) has no such model and carries its own description, so adding
+/// one changes only the overlay. Callers decide whether a download is needed
+/// only through `ModelCaps::needs_local_artifact`.
+fn build_catalog(overlay: &Overlay) -> Result<Vec<(ModelDescriptor, ModelCaps)>, String> {
+    let mut rows = Vec::with_capacity(overlay.models.len());
+    for entry in &overlay.models {
+        rows.push(match &entry.describes {
+            Some(described) => described_row(entry, described),
+            None => upstream_row(entry)?,
+        });
+    }
+    rows.sort_by_key(|(_, caps)| caps.rank);
+    Ok(rows)
+}
+
+/// A row from the upstream catalog model the entry names.
+fn upstream_row(entry: &OverlayEntry) -> Result<(ModelDescriptor, ModelCaps), String> {
+    let model = transcription_models()
+        .find(|m| m.id == entry.id && m.is_offered())
+        .ok_or_else(|| {
+            format!(
+                "{}: overlay entry does not identify an offered ASR model",
+                entry.id
+            )
+        })?;
+    let descriptor = model.descriptor(entry);
+    let caps = declared_row_caps(
+        entry,
+        &model.languages,
+        model.capabilities.language_detection,
+        model.capabilities.streaming,
+        model.max_audio_seconds,
+        model.long_form_strategy.as_deref() == Some("soft-window"),
+    );
+    Ok((descriptor, caps))
+}
+
+/// A row from the entry's own description: no artifact, nothing to download.
+fn described_row(entry: &OverlayEntry, d: &EntryDescription) -> (ModelDescriptor, ModelCaps) {
+    let descriptor = ModelDescriptor {
+        id: entry.id.clone(),
+        source: ModelSource::Local,
+        name: d.name.clone(),
+        description: d.description.clone(),
+        caps: CapabilityProbe {
+            verdict: Compatibility::Unknown,
+            display_name: Some(d.name.clone()),
+            architecture: None,
+            variant: None,
+            languages: Some(d.languages.clone()),
+            supports_streaming: Some(d.streaming),
+            supports_translation: Some(d.translate),
+            supports_language_detect: Some(d.language_detection),
+        },
+        files: Vec::new(),
+        default_quant: None,
+        speed_score: 0.0,
+        accuracy_score: 0.0,
+        recommended_rank: Some(entry.rank),
+        recommended: entry.recommended,
+    };
+    let caps = declared_row_caps(
+        entry,
+        &d.languages,
+        d.language_detection,
+        d.streaming,
+        d.max_audio_seconds,
+        false,
+    );
+    (descriptor, caps)
+}
+
+/// Declared capabilities for a row, the same rule whoever describes it.
+fn declared_row_caps(
+    entry: &OverlayEntry,
+    languages: &[String],
+    detects: bool,
+    streaming: bool,
+    max_audio_seconds: Option<f64>,
+    soft_window: bool,
+) -> ModelCaps {
+    let detector = crate::language_detection::policy::requires_language_detector(
+        &crate::language_detection::policy::ModelLanguages {
+            languages,
+            detects,
+            streaming,
+        },
+    );
+    ModelCaps::declared(
+        &entry.id,
+        (max_audio_seconds.unwrap_or_default() * 1000.0).round() as i64,
+        soft_window,
+        entry,
+    )
+    .with_language_detector(detector)
+    .with_streaming(streaming)
+}
+
+/// The overlay a network entry would join, plus that entry: an id no
+/// upstream catalog model has, described by the entry itself. Test data
+/// only; V1 ships no such entry and no network code.
+#[cfg(test)]
+fn overlay_with_network_entry() -> Overlay {
+    let entry: OverlayEntry = serde_json::from_str(
+        r#"{"id":"test-network-stub","rank":99,"recommended":false,"gpuRecommended":false,"vocabulary":true,"requiresNetwork":true,"describes":{"name":"Network stub","description":"Test only.","languages":["zh","en"],"maxAudioSeconds":120,"languageDetection":true}}"#,
+    )
+    .unwrap();
+    let mut overlay = OVERLAY.clone();
+    overlay.models.push(entry);
+    overlay.validate().unwrap();
+    overlay
+}
+
+/// The declared capabilities of that test network entry, built exactly as
+/// a bundled row is.
+#[cfg(test)]
+pub(crate) fn network_entry_caps() -> ModelCaps {
+    build_catalog(&overlay_with_network_entry())
+        .expect("the test overlay builds")
+        .into_iter()
+        .map(|(_, caps)| caps)
+        .find(|caps| caps.requires_network)
+        .expect("the test overlay has a network entry")
+}
+
+static CATALOG_ROWS: Lazy<Vec<(ModelDescriptor, ModelCaps)>> =
+    Lazy::new(|| build_catalog(&OVERLAY).expect("bundled overlay only lists offered ASR models"));
+
+/// Every model in the Shengxie overlay, normalised into registry descriptors.
 pub static CATALOG: Lazy<Vec<ModelDescriptor>> = Lazy::new(|| {
-    transcription_models()
-        .filter(|m| m.is_offered())
-        .map(ModelDescriptor::from)
+    CATALOG_ROWS
+        .iter()
+        .map(|(descriptor, _)| descriptor.clone())
         .collect()
 });
 
+/// The offered (default quant) registry ID; catalog short IDs are not
+/// accepted for operations on the registry.
+pub fn is_offered(id: &str) -> bool {
+    CATALOG_ROWS.iter().any(|(desc, _)| desc.id == id)
+}
+
+/// Resolve the default artifact's registry ID or the short overlay ID.
+pub fn declared_caps(id: &str) -> Option<&'static ModelCaps> {
+    CATALOG_ROWS
+        .iter()
+        .find(|(desc, caps)| desc.id == id || caps.id == id)
+        .map(|(_, caps)| caps)
+}
+
+/// Whether `id` runs on a network backend and so has no artifact to
+/// download (R4-53). False for every V1 model and for unlisted models.
+pub fn requires_network(id: &str) -> bool {
+    declared_caps(id).is_some_and(|caps| caps.requires_network)
+}
+
 /// The spoken-language detector the catalog names (`languageDetector`): the
-/// file Handy fetches, at the package's default quant, and the labels it can
+/// Q8_0 file Shengxie fetches, and the labels it can
 /// tell apart.
 pub struct LanguageDetectorFile {
     pub repo_id: String,
@@ -360,7 +499,7 @@ pub static LANGUAGE_DETECTOR: Lazy<Option<LanguageDetectorFile>> = Lazy::new(|| 
         .models
         .iter()
         .find(|m| m.id == id && m.role == "langid")?;
-    let file = model.default_file()?;
+    let file = model.files.get("Q8_0")?;
     Some(LanguageDetectorFile {
         repo_id: model.repository.clone(),
         revision: model.revision.clone(),
@@ -526,10 +665,8 @@ mod tests {
     }
 
     #[test]
-    fn all_flat_asr_models_are_offered_at_the_package_default() {
-        for m in transcription_models()
-            .filter(|m| m.default_file().is_some_and(|f| !f.filename.contains('/')))
-        {
+    fn allowlisted_models_are_offered_at_the_package_default() {
+        for m in transcription_models().filter(|m| OVERLAY.contains(&m.id)) {
             let id = format!("{}/{}", m.repository, m.default_file().unwrap().filename);
             let desc = CATALOG
                 .iter()
@@ -556,24 +693,126 @@ mod tests {
     }
 
     #[test]
-    fn handy_ranking_names_offered_models() {
-        for (id, _, _) in HANDY_RANKING {
-            let model = transcription_models()
-                .find(|m| m.id == *id)
-                .unwrap_or_else(|| panic!("ranked model {id} is not in the catalog"));
-            assert!(model.is_offered(), "ranked model {id} is not offered");
+    fn catalog_only_allowlisted_models() {
+        let actual: BTreeSet<_> = CATALOG_ROWS
+            .iter()
+            .map(|(_, caps)| caps.id.as_str())
+            .collect();
+        let expected: BTreeSet<_> = OVERLAY
+            .models
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect();
+        assert_eq!(actual, expected);
+        assert_eq!(CATALOG.iter().filter(|d| d.recommended).count(), 1);
+    }
+
+    #[test]
+    fn bundled_models_have_license_and_credit() {
+        for entry in &OVERLAY.models {
+            let data = entry.attribution.as_ref().expect("model needs attribution");
+            assert!(!data.license.trim().is_empty());
+            assert!(!data.credit.trim().is_empty());
         }
+    }
+
+    #[test]
+    fn adding_model_needs_only_overlay() {
+        #[derive(Deserialize)]
+        struct Extra {
+            model: OverlayEntry,
+        }
+        let fixture: Extra = serde_json::from_str(include_str!(
+            "../../../crates/shengxie-core/tests/fixtures/add_model.json"
+        ))
+        .unwrap();
+        let entry = fixture.model;
+        assert!(!OVERLAY.contains(&entry.id));
+        let m = transcription_models().find(|m| m.id == entry.id).unwrap();
+        let mut overlay = OVERLAY.clone();
+        overlay.models.push(entry.clone());
+        overlay.validate().unwrap();
+        let rows = build_catalog(&overlay).unwrap();
+        assert_eq!(rows.len(), OVERLAY.models.len() + 1);
+        let (desc, caps) = rows.iter().find(|(_, c)| c.id == entry.id).unwrap();
+        assert_eq!(desc.name, m.name);
+        assert_eq!(caps.rank, entry.rank);
         assert_eq!(
-            CATALOG.iter().filter(|d| d.recommended).count(),
-            HANDY_RANKING.iter().filter(|(_, _, r)| *r).count()
+            caps.max_audio_ms,
+            (m.max_audio_seconds.unwrap_or_default() * 1000.0).round() as i64
         );
+        assert_eq!(caps.vocabulary, Some(entry.vocabulary));
+    }
+
+    /// R4-53① (B2): a network entry needs only the overlay. It is not looked
+    /// up in the upstream catalog, has nothing to download, and keeps the
+    /// same capability rules as a local entry.
+    #[test]
+    fn network_entry_needs_only_overlay() {
+        let overlay = overlay_with_network_entry();
+        assert!(!transcription_models().any(|m| m.id == "test-network-stub"));
+        let rows = build_catalog(&overlay).unwrap();
+        assert_eq!(rows.len(), OVERLAY.models.len() + 1);
+        let (desc, caps) = rows
+            .iter()
+            .find(|(_, c)| c.id == "test-network-stub")
+            .unwrap();
+        assert_eq!(desc.id, "test-network-stub");
+        assert_eq!(desc.name, "Network stub");
+        assert!(desc.files.is_empty());
+        assert!(matches!(desc.source, ModelSource::Local));
+        assert!(caps.requires_network);
+        assert!(!caps.needs_local_artifact());
+        assert_eq!(caps.max_audio_ms, 120_000);
+        assert_eq!(caps.vocabulary, Some(true));
+        assert_eq!(caps.streaming, Some(false));
+        assert!(!caps.needs_language_detector, "it detects by itself");
+        // The bundled rows are unchanged by the addition.
+        for (bundled, (_, caps)) in CATALOG_ROWS.iter().zip(rows.iter()) {
+            assert_eq!(&bundled.1, caps);
+        }
+    }
+
+    /// V1 ships the three-model allowlist and no network entry (R3-21,
+    /// R4-13, A6 offline proof unchanged).
+    #[test]
+    fn bundled_overlay_is_offline() {
+        assert_eq!(OVERLAY.models.len(), 3);
+        assert_eq!(CATALOG.len(), 3);
+        for entry in &OVERLAY.models {
+            assert!(!entry.requires_network, "{}", entry.id);
+            assert!(entry.describes.is_none(), "{}", entry.id);
+        }
+        for (_, caps) in CATALOG_ROWS.iter() {
+            assert!(!caps.requires_network, "{}", caps.id);
+            assert!(caps.needs_local_artifact(), "{}", caps.id);
+        }
+    }
+
+    #[test]
+    fn needs_language_detector_uses_upstream_rule() {
+        let needs = |rank| {
+            CATALOG_ROWS
+                .iter()
+                .find(|(_, c)| c.rank == rank)
+                .unwrap()
+                .1
+                .needs_language_detector
+        };
+        assert!(!needs(1));
+        assert!(needs(2));
+        assert!(!needs(3));
     }
 
     #[test]
     fn every_offered_model_has_mirror_fallbacks_with_hashes() {
         // The mirror fallback is the safety net for HF outages and blocked
         // networks; an offered entry without one silently loses that net.
-        for d in CATALOG.iter() {
+        // A network entry (R4-53) has no artifact and so no mirror.
+        for (d, _) in CATALOG_ROWS
+            .iter()
+            .filter(|(_, caps)| caps.needs_local_artifact())
+        {
             let mirrors = mirror_fallbacks(&d.id);
             assert!(!mirrors.is_empty(), "{}: no mirror fallbacks", d.id);
             for m in &mirrors {

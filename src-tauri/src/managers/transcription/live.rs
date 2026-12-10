@@ -71,6 +71,7 @@ impl<'a> LiveSession<'a> {
                     })),
                     model_id,
                     backend,
+                    super::policy::ModelTraits::of(info),
                 )))
             }
         };
@@ -92,7 +93,7 @@ impl<'a> LiveSession<'a> {
                 Ok(stream
                     .finish()?
                     .map(|(text, model_detected_language)| RunOutcome {
-                        setup: *setup,
+                        report: setup.report(),
                         text,
                         model_detected_language,
                     }))
@@ -127,7 +128,7 @@ fn finish_chunks(
             }
             let (text, model_detected_language) = join_chunks(transcripts);
             Ok(Some(RunOutcome {
-                setup,
+                report: setup.report(),
                 text,
                 model_detected_language,
             }))

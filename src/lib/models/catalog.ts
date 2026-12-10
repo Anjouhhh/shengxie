@@ -109,6 +109,24 @@ export const picksFor = (
     .filter((p): p is ModelPick => p !== null)
     .sort((a, b) => ROLE_ORDER.indexOf(a.role) - ROLE_ORDER.indexOf(b.role));
 
+/**
+ * The picks with `recommended` (the product overlay's choice) as the main
+ * pick. It replaces the package's own main pick and keeps no second role;
+ * without a recommended model the picks are unchanged.
+ */
+export const withRecommendedPick = (
+  picks: ModelPick[],
+  recommended: CatalogModel | undefined,
+): ModelPick[] =>
+  recommended
+    ? [
+        { model: recommended, role: "pick" },
+        ...picks.filter(
+          (p) => p.role !== "pick" && p.model.id !== recommended.id,
+        ),
+      ]
+    : picks;
+
 /** Usable models for these languages, ordered by the package's overall cost on this tier. */
 const rankFor = (
   languages: string[],

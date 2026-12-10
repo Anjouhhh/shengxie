@@ -1096,7 +1096,11 @@ impl ModelManager {
     pub fn get_available_models(&self) -> Vec<ModelInfo> {
         let mut list: Vec<ModelInfo> = {
             let models = self.available_models.lock().unwrap();
-            models.values().cloned().collect()
+            models
+                .values()
+                .filter(|model| crate::catalog::is_offered(&model.id))
+                .cloned()
+                .collect()
         };
         // Stable, reasonable order: catalog editorial rank first (lower = higher
         // priority), then any other recommended model, then by accuracy, speed,
@@ -1277,7 +1281,7 @@ impl ModelManager {
     pub fn get_retired_models(&self) -> Vec<RetiredModel> {
         RETIRED_ONNX_MODELS
             .iter()
-            .filter(|model| self.is_retired_on_disk(model))
+            .filter(|model| self.is_retired_on_disk(model) && crate::catalog::CATALOG.iter().any(|desc| matches!(&desc.source, ModelSource::HuggingFace { repo_id, .. } if repo_id == model.replacement_repo)))
             .map(|model| RetiredModel {
                 id: model.id.to_string(),
                 name: model.name.to_string(),
@@ -2181,6 +2185,7 @@ impl ModelManager {
                 ));
             }
             let mut completed = false;
+            let mut last_mirror_error = None;
             for mirror in mirrors {
                 info!("Falling back to mirror for {}: {}", model_id, mirror.url);
                 match self
@@ -2205,15 +2210,26 @@ impl ModelManager {
                             "Mirror download failed for {} from {}: {:?}",
                             model_id, mirror.url, e
                         );
+                        last_mirror_error = Some(e);
                     }
                 }
             }
             if !completed {
-                return Err(anyhow::anyhow!(
-                    "Download failed from Hugging Face ({}) and {} mirror(s)",
-                    hf_error,
-                    mirrors.len()
-                ));
+                // Keep the mirror's own reason (a checksum mismatch, say) so
+                // the frontend can tell the user what to do.
+                return Err(match last_mirror_error {
+                    Some(mirror_error) => anyhow::anyhow!(
+                        "Download failed from Hugging Face ({}) and {} mirror(s); last mirror error: {}",
+                        hf_error,
+                        mirrors.len(),
+                        mirror_error
+                    ),
+                    None => anyhow::anyhow!(
+                        "Download failed from Hugging Face ({}) and {} mirror(s)",
+                        hf_error,
+                        mirrors.len()
+                    ),
+                });
             }
         }
 
@@ -2262,6 +2278,10 @@ impl ModelManager {
     }
 
     pub async fn download_model(&self, model_id: &str) -> Result<()> {
+        anyhow::ensure!(
+            crate::catalog::is_offered(model_id),
+            "Model is not in the download catalog"
+        );
         let model_info = {
             let models = self.available_models.lock().unwrap();
             models.get(model_id).cloned()
@@ -2726,11 +2746,10 @@ mod tests {
         path
     }
 
-    fn catalog_model(id_prefix: &str) -> &'static ModelDescriptor {
+    fn catalog_model() -> &'static ModelDescriptor {
         crate::catalog::CATALOG
-            .iter()
-            .find(|d| d.id.starts_with(id_prefix))
-            .unwrap_or_else(|| panic!("catalog has {id_prefix}"))
+            .first()
+            .expect("catalog offers a model")
     }
 
     fn hf_source(desc: &ModelDescriptor) -> (&str, &str) {
@@ -2741,29 +2760,12 @@ mod tests {
     }
 
     #[test]
-    fn test_every_retired_model_has_a_downloadable_replacement() {
-        // A missing replacement would silently hide a row in the migration UI.
+    fn downloadable_migration_entries_are_in_the_overlay() {
         let mut registry = HashMap::new();
         ModelManager::seed_catalog_models(&mut registry);
-        for retired in RETIRED_ONNX_MODELS {
-            let replacement = registry
-                .values()
-                .find(|info| {
-                    matches!(&info.source, ModelSource::HuggingFace { repo_id, .. }
-                        if repo_id == retired.replacement_repo)
-                })
-                .unwrap_or_else(|| {
-                    panic!(
-                        "{}: replacement {} is not offered",
-                        retired.id, retired.replacement_repo
-                    )
-                });
-            assert!(
-                !crate::catalog::mirror_fallbacks(&replacement.id).is_empty(),
-                "{}: replacement {} has no mirror fallback",
-                retired.id,
-                replacement.id
-            );
+        for replacement in registry.values() {
+            assert!(crate::catalog::is_offered(&replacement.id));
+            assert!(!crate::catalog::mirror_fallbacks(&replacement.id).is_empty());
         }
     }
 
@@ -2793,7 +2795,7 @@ mod tests {
 
     #[test]
     fn test_old_q5_is_discovered_and_survives_deleting_all_q8_copies() {
-        let desc = catalog_model("handy-computer/whisper-large-v3-gguf/");
+        let desc = catalog_model();
         let (repo, revision) = hf_source(desc);
         let q5 = desc.files.iter().find(|f| f.quant == "Q5_K_M").unwrap();
         let q8 = desc.default_file().unwrap();
@@ -2877,7 +2879,7 @@ mod tests {
         // fail the delete, not report success while the model stays on disk.
         use std::os::unix::fs::PermissionsExt;
 
-        let desc = catalog_model("handy-computer/canary-180m-flash-gguf/");
+        let desc = catalog_model();
         let (repo_id, revision) = hf_source(desc);
         let filename = &desc.default_file().unwrap().filename;
         let caches_in = |cache: &TempDir| vec![Cache::new(cache.path().to_path_buf())];

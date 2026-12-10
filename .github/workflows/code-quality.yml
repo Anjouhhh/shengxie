@@ -61,6 +61,9 @@ jobs:
       - name: Test keyboard utilities
         run: bun run test:keyboard
 
+      - name: Test onboarding rules
+        run: bun run test:onboarding-logic
+
       - name: Run ESLint
         run: bun run lint
 

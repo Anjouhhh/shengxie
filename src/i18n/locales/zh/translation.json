@@ -126,7 +126,10 @@
       "retryDownload": "重试下载",
       "cardProgress": "正在下载 {{percent}}%，{{done}} / {{total}}",
       "timeLeft": "还剩 {{time}}",
-      "speedLeft": "{{speed}}，还剩 {{time}}"
+      "speedLeft": "{{speed}}，还剩 {{time}}",
+      "checksumFailed": "校验失败，请重新下载",
+      "checksumDetail": "{{name}} 的文件与清单记录不一致",
+      "cancel": "取消下载"
     },
     "model": {
       "title": "选择语音模型",
@@ -143,6 +146,9 @@
         "accurate": "错误最少，但更慢"
       },
       "model": "模型",
+      "license": "许可：{{license}}",
+      "credit": "署名：{{credit}}",
+      "gpuRecommended": "建议有显卡（Vulkan）",
       "showAll": "显示全部 {{count}} 个模型",
       "download": "下载（{{size}}）",
       "downloadInstead": "改为下载（{{size}}）",
@@ -166,7 +172,9 @@
       "pressKeys": "请按下新的按键",
       "addKey": "再加一个按键",
       "cancel": "取消",
-      "tryIt": "亲自试试"
+      "tryIt": "亲自试试",
+      "altGrHint": "需要 AltGr 输入字符的布局请改用 F9。",
+      "useF9": "改用 F9"
     },
     "try": {
       "title": "来试一试吧！",
@@ -198,8 +206,8 @@
     },
     "done": {
       "title": "一切就绪",
-      "subMac": "声写现在位于菜单栏中。在任何应用里按住或轻按 <keys/> 即可说话。",
-      "subTray": "声写现在位于系统托盘中。在任何应用里按住或轻按 <keys/> 即可说话。",
+      "subMac": "声写现在位于菜单栏中。在任何应用里按住 <keys/> 说话，松开文字就出现。",
+      "subTray": "声写现在位于系统托盘中。在任何应用里按住 <keys/> 说话，松开文字就出现。",
       "hint": "这些内容以后可以在“设置”中更改",
       "highFiveLabel": "击掌",
       "atLogin": "登录时启动声写",
@@ -335,6 +343,7 @@
         "loading": "加载快捷键中...",
         "none": "未配置快捷键",
         "notFound": "未找到快捷键",
+        "imeToggleConflict": "Ctrl+Space 可能同时切换中文输入法。建议改用其他快捷键以避免冲突。",
         "pressKeys": "请按键...",
         "bindings": {
           "transcribe": {
@@ -744,7 +753,7 @@
       "updateChecks": {
         "label": "检查更新",
         "description": "自动检查声写的新版本",
-        "lockedDescription": "已被系统配置禁用 (HANDY_DISABLE_UPDATER)"
+        "lockedDescription": "已被系统配置禁用"
       },
       "whatsNewPreview": {
         "title": "预览新功能",
@@ -794,6 +803,7 @@
         "never": "从不",
         "preserveLimit": "保留最新 {{count}} 条",
         "days3": "3 天后",
+        "days7": "7 天后",
         "weeks2": "2 周后",
         "months3": "3 个月后",
         "placeholder": "选择保留期限..."
@@ -988,7 +998,6 @@
     "blockedNoCulprit_other": "macOS 正在暂时阻止 {{count}} 个快捷键",
     "recorderBlockedWithCulprit": "{{name}} 可能正在阻止快捷键更改",
     "recorderBlockedNoCulprit": "macOS 正在暂时阻止快捷键更改",
-    "learnMore": "如何解决",
     "recorderBlocked": "当前无法录制快捷键——macOS 的 Secure Input 正在阻止按键事件。请先解决 Secure Input 警告。",
     "dismiss": "关闭"
   }

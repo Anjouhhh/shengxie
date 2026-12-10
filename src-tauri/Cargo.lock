@@ -2467,6 +2467,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "shengxie-core",
  "signal-hook",
  "specta",
  "specta-typescript",
@@ -5670,6 +5671,15 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "digest",
+]
+
+[[package]]
+name = "shengxie-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "specta",
 ]
 
 [[package]]

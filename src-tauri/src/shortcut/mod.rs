@@ -164,6 +164,14 @@ pub struct BindingResponse {
     error: Option<String>,
 }
 
+/// Whether this binding is likely to also toggle the Windows Chinese IME.
+#[tauri::command]
+#[specta::specta]
+pub fn has_ime_binding_conflict(binding: String) -> bool {
+    cfg!(target_os = "windows")
+        && shengxie_core::binding_policy::binding_warning(&binding).is_some()
+}
+
 #[tauri::command]
 #[specta::specta]
 pub fn change_binding(
@@ -174,6 +182,9 @@ pub fn change_binding(
     // Reject empty bindings — every shortcut should have a value
     if binding.trim().is_empty() {
         return Err("Binding cannot be empty".to_string());
+    }
+    if !shengxie_core::binding_policy::binding_allowed(&binding) {
+        return Err("Shift alone cannot be used as a shortcut".to_string());
     }
 
     let mut settings = settings::get_settings(&app);
@@ -1401,8 +1412,12 @@ pub fn change_append_trailing_space_setting(app: AppHandle, enabled: bool) -> Re
 #[tauri::command]
 #[specta::specta]
 pub fn change_lazy_stream_close_setting(app: AppHandle, enabled: bool) -> Result<(), String> {
+    // The stream closes as soon as recording stops (R4-27); lazy close is refused.
+    if enabled {
+        return Err("Lazy stream close is not supported".to_string());
+    }
     let mut settings = settings::get_settings(&app);
-    settings.lazy_stream_close = enabled;
+    settings.lazy_stream_close = false;
     settings::write_settings(&app, settings);
     Ok(())
 }

@@ -33,3 +33,11 @@ hardware.
 The Linux build needs the WebKitGTK, GTK layer shell, ALSA and Vulkan dev
 packages listed in `.github/workflows/test.yml`. Windows needs Visual Studio
 Build Tools (C++), the Vulkan SDK and SPIRV-Headers as in `build.yml`.
+
+### Environment flag compatibility
+
+`SHENGXIE_NO_GTK_LAYER_SHELL` and `SHENGXIE_KEEP_VULKAN_IMPLICIT_LAYERS`
+replace the `HANDY_` spellings of those two flags. An existing `HANDY_`
+flag still works if its `SHENGXIE_` counterpart is unset. An explicit
+false value on the new flag overrides a truthy legacy value. The explicit
+`VK_LOADER_LAYERS_DISABLE` override continues to take precedence.

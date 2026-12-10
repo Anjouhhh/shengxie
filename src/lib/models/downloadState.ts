@@ -15,8 +15,20 @@ export type DownloadState =
     }
   | { state: "checking" }
   | { state: "ready" }
-  /** It stopped before it finished: failed, or cut off by a quit. */
-  | { state: "failed" };
+  /**
+   * It stopped before it finished: failed, cut off by a quit, or cancelled.
+   * `checksum`: the file didn't match the catalog's SHA-256 and was removed,
+   * so it has to be downloaded again.
+   */
+  | { state: "failed"; reason?: "checksum" };
+
+/**
+ * The backend's error for a file whose SHA-256 differs from the catalog
+ * (`CHECKSUM_FAILED` in src-tauri/src/managers/model/download.rs). It may be
+ * wrapped, for example after a mirror fallback.
+ */
+export const isChecksumFailure = (error: string | null | undefined): boolean =>
+  !!error && /download verification failed/i.test(error);
 
 /** The parts of the model store a download's state is read from. */
 interface DownloadSources {

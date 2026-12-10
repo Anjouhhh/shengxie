@@ -42,9 +42,9 @@ use specta_typescript::{BigIntExportBehavior, Typescript};
 use tauri_specta::{collect_commands, collect_events, Builder};
 #[cfg(target_os = "linux")]
 pub use utils::apply_handy_gdk_backend;
-pub use utils::env_flag_enabled;
 #[cfg(target_os = "linux")]
 pub use utils::{disable_gamescope_wsi_layer, gamescope_wsi_disabled_by_handy};
+pub use utils::{env_flag_enabled, env_flag_enabled_with_legacy};
 
 use env_filter::Builder as EnvFilterBuilder;
 use managers::audio::AudioRecordingManager;
@@ -762,6 +762,7 @@ pub fn run(cli_args: CliArgs) {
     let specta_builder = Builder::<tauri::Wry>::new()
         .commands(collect_commands![
             shortcut::change_binding,
+            shortcut::has_ime_binding_conflict,
             shortcut::reset_binding,
             shortcut::change_shortcut_activation_setting,
             shortcut::change_hold_threshold_ms_setting,
@@ -848,6 +849,7 @@ pub fn run(cli_args: CliArgs) {
             commands::complete_onboarding,
             commands::models::get_available_models,
             commands::models::get_model_info,
+            commands::models::model_caps,
             commands::models::download_model,
             commands::models::download_language_detector,
             commands::models::is_language_detector_downloaded,
@@ -1028,9 +1030,9 @@ pub fn run(cli_args: CliArgs) {
         .setup(move |app| {
             #[cfg(target_os = "windows")]
             log::info!(
-                "Vulkan layer policy: VK_LOADER_LAYERS_DISABLE={:?}, HANDY_KEEP_VULKAN_IMPLICIT_LAYERS={}",
+                "Vulkan layer policy: VK_LOADER_LAYERS_DISABLE={:?}, implicit-layer override enabled={}",
                 std::env::var_os("VK_LOADER_LAYERS_DISABLE"),
-                utils::env_flag_enabled("HANDY_KEEP_VULKAN_IMPLICIT_LAYERS"),
+                utils::env_flag_enabled_with_legacy("SHENGXIE_KEEP_VULKAN_IMPLICIT_LAYERS", "HANDY_KEEP_VULKAN_IMPLICIT_LAYERS"),
             );
             #[cfg(target_os = "linux")]
             log::info!(

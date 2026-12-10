@@ -126,7 +126,10 @@
       "retryDownload": "Retry download",
       "cardProgress": "Downloading {{percent}}%, {{done}} of {{total}}",
       "timeLeft": "{{time}} left",
-      "speedLeft": "{{speed}}, {{time}} left"
+      "speedLeft": "{{speed}}, {{time}} left",
+      "checksumFailed": "Verification failed. Please download again.",
+      "checksumDetail": "The {{name}} file doesn't match the catalog",
+      "cancel": "Cancel download"
     },
     "model": {
       "title": "Choose a speech model",
@@ -143,6 +146,9 @@
         "accurate": "Fewest mistakes, but slower"
       },
       "model": "Model",
+      "license": "License: {{license}}",
+      "credit": "Credits: {{credit}}",
+      "gpuRecommended": "GPU recommended (Vulkan)",
       "showAll": "Show all {{count}} models",
       "download": "Download {{size}}",
       "downloadInstead": "Download {{size}} instead",
@@ -166,7 +172,9 @@
       "pressKeys": "Press the new keys",
       "addKey": "Now add a key",
       "cancel": "Cancel",
-      "tryIt": "Try it yourself"
+      "tryIt": "Try it yourself",
+      "altGrHint": "If your keyboard layout types characters with AltGr, use F9 instead.",
+      "useF9": "Use F9"
     },
     "try": {
       "title": "Give it a try!",
@@ -198,8 +206,8 @@
     },
     "done": {
       "title": "You're all set",
-      "subMac": "Shengxie's in your menu bar now. Hold or tap <keys/> in any app to talk.",
-      "subTray": "Shengxie's in your system tray now. Hold or tap <keys/> in any app to talk.",
+      "subMac": "Shengxie's in your menu bar now. Hold <keys/> in any app to talk, and let go to see the words.",
+      "subTray": "Shengxie's in your system tray now. Hold <keys/> in any app to talk, and let go to see the words.",
       "hint": "You can change these later in Settings",
       "highFiveLabel": "High five",
       "atLogin": "Start Shengxie when I log in",
@@ -335,6 +343,7 @@
         "loading": "Loading shortcuts...",
         "none": "No shortcuts configured",
         "notFound": "Shortcut not found",
+        "imeToggleConflict": "Ctrl+Space may also toggle your Chinese input method. Choose another shortcut to avoid the conflict.",
         "pressKeys": "Press keys...",
         "bindings": {
           "transcribe": {
@@ -744,7 +753,7 @@
       "updateChecks": {
         "label": "Check for Updates",
         "description": "Automatically check for new versions of Shengxie",
-        "lockedDescription": "Disabled by system configuration (HANDY_DISABLE_UPDATER)"
+        "lockedDescription": "Disabled by system configuration"
       },
       "whatsNewPreview": {
         "title": "Preview What's New",
@@ -794,6 +803,7 @@
         "never": "Never",
         "preserveLimit": "Keep latest {{count}}",
         "days3": "After 3 days",
+        "days7": "After 7 days",
         "weeks2": "After 2 weeks",
         "months3": "After 3 months",
         "placeholder": "Select retention period..."
@@ -988,7 +998,6 @@
     "blockedNoCulprit_other": "macOS is temporarily blocking {{count}} shortcuts",
     "recorderBlockedWithCulprit": "{{name}} may be blocking shortcut changes",
     "recorderBlockedNoCulprit": "macOS is temporarily blocking shortcut changes",
-    "learnMore": "How to fix",
     "recorderBlocked": "Can't record shortcuts right now — macOS Secure Input is blocking key events. Resolve the Secure Input warning first.",
     "dismiss": "Dismiss"
   }

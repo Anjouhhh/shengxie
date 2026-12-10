@@ -1,3 +1,4 @@
+import shengxieCatalog from "../../../../src-tauri/src/catalog/shengxie.json";
 import React, { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "../../ui/Button";
@@ -97,7 +98,8 @@ export const Model: React.FC<ModelProps> = ({
     m.capabilities[CAPABILITIES[c].flag];
   const previews = (m: CatalogModel) => has(m, "preview");
   const pick = picks.find((p) => p.role === "pick") ?? picks[0];
-  const selectedId = modelId ?? downloadId ?? pick?.model.id ?? null;
+  const selectedId =
+    modelId ?? downloadId ?? models.recommended?.id ?? pick?.model.id ?? null;
   const isPick = (id: string | null) =>
     !!id && picks.some((p) => p.model.id === id);
   // A model picked from the full list stays as a fourth card unless a pick.
@@ -222,7 +224,11 @@ export const Model: React.FC<ModelProps> = ({
     if (s.state === "failed")
       return (
         <span className="mt-[10px] text-label text-warning">
-          {t("onboarding.download.failed")}
+          {t(
+            s.reason === "checksum"
+              ? "onboarding.download.checksumFailed"
+              : "onboarding.download.failed",
+          )}
         </span>
       );
     if (s.state !== "downloading" && s.state !== "checking") return null;
@@ -510,6 +516,15 @@ export const Model: React.FC<ModelProps> = ({
     t("onboarding.model.hint")
   );
 
+  const entry = shengxieCatalog.models.find((item) => item.id === selected.id);
+  const disclosure = entry && (
+    <aside className="flex-none space-y-1 text-start text-xs text-ink-2">
+      <p>{t("onboarding.model.license", entry.attribution)}</p>
+      <p>{t("onboarding.model.credit", entry.attribution)}</p>
+      {entry.gpuRecommended && <p>{t("onboarding.model.gpuRecommended")}</p>}
+    </aside>
+  );
+
   const title = <span data-vt="mf-title">{t("onboarding.model.title")}</span>;
   const sub = <span data-vt="mf-sub">{t("onboarding.model.subtitle")}</span>;
 
@@ -542,6 +557,7 @@ export const Model: React.FC<ModelProps> = ({
           align="stretch"
           header={<ScreenHeader title={title} sub={sub} />}
         >
+          {disclosure}
           <div
             role="radiogroup"
             aria-label={t("onboarding.model.label")}
@@ -619,6 +635,7 @@ export const Model: React.FC<ModelProps> = ({
         align="stretch"
         header={<ScreenHeader title={title} sub={sub} />}
       >
+        {disclosure}
         <ModelTable
           grading={grading}
           filters={filters}

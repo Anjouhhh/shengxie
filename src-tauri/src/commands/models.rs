@@ -23,6 +23,15 @@ pub async fn get_model_info(
     Ok(model_manager.get_model_info(&model_id))
 }
 
+#[tauri::command]
+#[specta::specta]
+pub fn model_caps(
+    tm: State<'_, Arc<TranscriptionManager>>,
+    model_id: String,
+) -> Option<shengxie_core::model_caps::ModelCaps> {
+    tm.model_caps(&model_id)
+}
+
 /// Re-scan local sources (custom models dir + shared HF cache) for models added
 /// since launch
 #[tauri::command]
@@ -165,7 +174,9 @@ pub fn switch_active_model(app: &AppHandle, model_id: &str) -> Result<(), String
         .get_model_info(model_id)
         .ok_or_else(|| format!("Model not found: {}", model_id))?;
 
-    if !model_info.is_downloaded {
+    let needs_artifact =
+        crate::catalog::declared_caps(model_id).is_none_or(|caps| caps.needs_local_artifact());
+    if needs_artifact && !model_info.is_downloaded {
         return Err(format!("Model not downloaded: {}", model_id));
     }
 

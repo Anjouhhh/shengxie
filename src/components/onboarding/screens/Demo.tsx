@@ -19,9 +19,11 @@ import { WindowBar } from "../WindowBar";
 import { OnboardingShell, ScreenHeader, ScreenMain } from "../OnboardingShell";
 import { useOnboardingStore } from "../onboardingStore";
 import { demoLine } from "../data/samples";
+import { waysFor, type Way } from "../ways";
+import { TextLink } from "../../ui/TextLink";
 import "./demo.css";
 
-type Mode = "hold" | "tap";
+type Mode = Way;
 type PillState = "hidden" | "rec" | "work";
 /** The pointer on the drawn screen: off to the side, on the field, gone. */
 type Pointer = "rest" | "field" | "gone";
@@ -316,15 +318,17 @@ const Lit: React.FC<{ on?: boolean; children?: React.ReactNode }> = ({
  */
 const DemoSentence: React.FC<{
   mode: Mode;
+  /** The ways the configured activation supports. */
+  ways: Mode[];
   phrase: Phrase;
   /** While changing the shortcut, one line in the sentence's place. */
   say: string | null;
-}> = ({ mode, phrase, say }) => {
+}> = ({ mode, ways, phrase, say }) => {
   const { t } = useTranslation();
   const cell = "col-start-1 row-start-1";
   return (
     <>
-      {(["hold", "tap"] as const).map((m) => {
+      {ways.map((m) => {
         const on = !say && m === mode;
         return (
           <span
@@ -383,13 +387,18 @@ export const Demo: React.FC<DemoProps> = ({
   onContinue,
 }) => {
   const { t } = useTranslation();
-  const { getSetting } = useSettings();
+  const { getSetting, updateBinding } = useSettings();
   const { languages, script, preview } = useOnboardingStore();
   const binding = getSetting("bindings")?.transcribe;
   const shortcut = binding?.current_binding ?? "";
   const [still] = useState(prefersReducedMotion);
+  // Only the ways the hotkey supports: push-to-talk (the default) has no tap.
+  const ways = waysFor(getSetting("shortcut_activation"));
+  const waysRef = useRef(ways);
+  waysRef.current = ways;
+  const firstWay = ways[0];
 
-  const [chapter, setChapter] = useState<Mode>("hold");
+  const [chapter, setChapter] = useState<Mode>(firstWay);
   const [phrase, setPhrase] = useState<Phrase>(0);
   const [pointer, setPointer] = useState<Pointer>("rest");
   const [clickKey, setClickKey] = useState(0);
@@ -405,7 +414,7 @@ export const Demo: React.FC<DemoProps> = ({
 
   // The engine's own bookkeeping, outside React's renders.
   const timers = useRef<ReturnType<typeof setTimeout>[]>([]);
-  const nextMode = useRef<Mode>("hold");
+  const nextMode = useRef<Mode>(firstWay);
 
   const clear = () => {
     timers.current.forEach(clearTimeout);
@@ -459,7 +468,8 @@ export const Demo: React.FC<DemoProps> = ({
   const play = useCallback(
     (mode: Mode = nextMode.current) => {
       clear();
-      nextMode.current = mode === "hold" ? "tap" : "hold";
+      const order = waysRef.current;
+      nextMode.current = order[(order.indexOf(mode) + 1) % order.length];
       const { script: beats, ms, still: at } = CHAPTERS[mode];
       if (still) {
         for (const [time, beat] of beats)
@@ -474,7 +484,7 @@ export const Demo: React.FC<DemoProps> = ({
   );
 
   useEffect(() => {
-    nextMode.current = "hold";
+    nextMode.current = waysRef.current[0];
     play();
     return clear;
     // The loop starts once; it reschedules itself.
@@ -490,7 +500,7 @@ export const Demo: React.FC<DemoProps> = ({
 
   // The loop stops while new keys go in, and starts over after.
   const capture = useShortcutCapture("transcribe", os, {
-    onDone: () => play("hold"),
+    onDone: () => play(waysRef.current[0]),
     inert: preview,
     escapeCancels: true,
   });
@@ -529,7 +539,14 @@ export const Demo: React.FC<DemoProps> = ({
         header={
           <ScreenHeader
             title={t("onboarding.demo.title")}
-            sub={<DemoSentence mode={chapter} phrase={phrase} say={say} />}
+            sub={
+              <DemoSentence
+                mode={chapter}
+                ways={ways}
+                phrase={phrase}
+                say={say}
+              />
+            }
             // 8px, not 4: the bold lead-in would read as the title's next line.
             subClassName="mt-[8px]! grid items-center justify-items-center"
           />
@@ -594,6 +611,22 @@ export const Demo: React.FC<DemoProps> = ({
             )}
           </span>
         </button>
+        {/* Right Alt is AltGr on many layouts, which type characters with it. */}
+        {shortcut === "alt_right" && !capture.capturing && (
+          <p
+            data-testid="altgr-hint"
+            className="mt-[10px] text-label text-ink-3"
+          >
+            {t("onboarding.demo.altGrHint")}{" "}
+            <TextLink
+              onClick={() => {
+                if (!preview) void updateBinding("transcribe", "f9");
+              }}
+            >
+              {t("onboarding.demo.useF9")}
+            </TextLink>
+          </p>
+        )}
       </ScreenMain>
     </OnboardingShell>
   );
