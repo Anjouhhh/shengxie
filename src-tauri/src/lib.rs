@@ -1208,6 +1208,8 @@ pub fn run(cli_args: CliArgs) {
             WEBVIEW_LOG_STREAMING.store(settings.debug_mode, Ordering::Relaxed);
             let app_handle = app.handle().clone();
             app.manage(TranscriptionCoordinator::new(app_handle.clone()));
+            #[cfg(windows)]
+            shortcut::init_windows_escape(&app_handle);
 
             initialize_core_logic(&app_handle);
 

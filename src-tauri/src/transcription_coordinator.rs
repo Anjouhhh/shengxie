@@ -147,7 +147,7 @@ enum Command {
         pressed: bool,
     },
     #[cfg(windows)]
-    NonRepeatingCancelPress,
+    WindowsEscapePress,
     ProcessingFinished {
         ticket: u64,
     },
@@ -617,7 +617,7 @@ impl TranscriptionCoordinator {
                             }
                         }
                         #[cfg(windows)]
-                        Command::NonRepeatingCancelPress => {
+                        Command::WindowsEscapePress => {
                             if state.accepts_non_repeating_cancel_press() {
                                 cancel(&app, &mut state, CancelSource::Shortcut);
                             }
@@ -718,8 +718,11 @@ impl TranscriptionCoordinator {
     }
 
     #[cfg(windows)]
-    pub fn send_non_repeating_cancel_press(&self) {
-        self.send_cancel_command(Command::NonRepeatingCancelPress);
+    pub fn windows_escape_sender(&self) -> impl Fn() + Send + 'static {
+        let tx = self.tx.clone();
+        move || {
+            let _ = tx.send(Command::WindowsEscapePress);
+        }
     }
 
     fn send_cancel_command(&self, command: Command) {
@@ -2061,8 +2064,8 @@ mod tests {
         assert_eq!(state.stage, Stage::Idle);
         assert!(!state.accepts_non_repeating_cancel_press());
 
-        // The Windows smoke probe covers which physical edges produce a press
-        // across real unregister/register. No release message reaches this layer.
+        // The Windows smoke probe covers which injected edges produce a press
+        // as the Windows hook is disarmed and re-armed. No release message reaches this layer.
         assert!(matches!(
             state.on_input(ptt_input(true), now + ms(700)),
             Some(Effect::Start { .. })

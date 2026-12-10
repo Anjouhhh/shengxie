@@ -1,0 +1,150 @@
+#[cfg(not(windows))]
+fn main() {
+    panic!("This regression probe requires a Windows desktop");
+}
+
+#[cfg(windows)]
+#[path = "../../../../src-tauri/src/shortcut/windows_escape.rs"]
+mod windows_escape;
+
+#[cfg(windows)]
+fn main() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        keybd_event, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, KEYBD_EVENT_FLAGS,
+        KEYEVENTF_KEYUP, VK_ESCAPE, VK_LCONTROL,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_REMOVE, WM_HOTKEY};
+    use windows_escape::WindowsEscape;
+
+    static REQUESTED: AtomicBool = AtomicBool::new(false);
+    const DOWNSTREAM: i32 = 1;
+    const WAIT: Duration = Duration::from_millis(150);
+
+    fn press(vk: u16, down: bool) {
+        let flags = if down {
+            KEYBD_EVENT_FLAGS(0)
+        } else {
+            KEYEVENTF_KEYUP
+        };
+        unsafe { keybd_event(vk as u8, 0, flags, 0) };
+    }
+    fn escape(down: bool) {
+        press(VK_ESCAPE.0, down);
+    }
+    fn observe_downstream(expect: bool, label: &str) {
+        let deadline = Instant::now() + if expect { Duration::from_secs(2) } else { WAIT };
+        let mut message = MSG::default();
+        let mut found = false;
+        while Instant::now() < deadline {
+            if unsafe { PeekMessageW(&mut message, None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE) }
+                .as_bool()
+            {
+                assert_eq!(message.wParam.0, DOWNSTREAM as usize);
+                found = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        println!("{label}: downstream={found}");
+        assert_eq!(found, expect, "{label}");
+    }
+
+    struct Cleanup;
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            REQUESTED.store(false, Ordering::SeqCst);
+            unsafe {
+                let _ = UnregisterHotKey(None, DOWNSTREAM);
+            }
+            press(VK_LCONTROL.0, false);
+            escape(false);
+        }
+    }
+
+    // A downstream system hotkey sees any bare Esc passed through by our hook.
+    // Using no modifiers and no repeat suppression is an intentional control.
+    unsafe { RegisterHotKey(None, DOWNSTREAM, HOT_KEY_MODIFIERS(0), VK_ESCAPE.0.into()) }
+        .expect("register downstream Escape detector");
+    let (tx, rx) = mpsc::channel();
+    let hook = WindowsEscape::start(&REQUESTED, move || {
+        let _ = tx.send(());
+    })
+    .expect("install production Escape hook");
+    let _cleanup = Cleanup;
+    let check = |label: &str, received: bool, downstream: bool| {
+        let observed = if received {
+            rx.recv_timeout(Duration::from_secs(2)).is_ok()
+        } else {
+            rx.recv_timeout(WAIT).is_ok()
+        };
+        println!("{label}: cancel_edges={}", u8::from(observed));
+        assert_eq!(observed, received, "{label}");
+        observe_downstream(downstream, label);
+    };
+    escape(false);
+    escape(true);
+    check("idle Escape goes downstream", false, true);
+    escape(false);
+    hook.set_armed(true);
+    REQUESTED.store(true, Ordering::SeqCst);
+    escape(true);
+    check("one edge discards B", true, false);
+    escape(true);
+    check("repeated down cannot cancel A", false, false);
+
+    REQUESTED.store(false, Ordering::SeqCst);
+    hook.set_armed(false); // A drains and app unregisters cancellation.
+    escape(true);
+    check("held across unregister: idle goes downstream", false, true);
+    hook.set_armed(true); // C starts; app registers cancellation again.
+    REQUESTED.store(true, Ordering::SeqCst);
+    escape(true);
+    check("held across re-register: C survives", false, false);
+    escape(false);
+    escape(true);
+    check("first fresh press can cancel C", true, false);
+
+    REQUESTED.store(false, Ordering::SeqCst);
+    hook.set_armed(false);
+    escape(false); // Release in the unregistered gap.
+                   // Fence the release with another idle down/up; both are observed on the same hook.
+    escape(true);
+    check("fresh press during the gap is not a cancel", false, true);
+    hook.set_armed(true);
+    REQUESTED.store(true, Ordering::SeqCst);
+    escape(true);
+    check(
+        "a press begun in the gap cannot become a cancel by repeating",
+        false,
+        true,
+    );
+    escape(false);
+    escape(true);
+    check("first new press after gap hold cancels", true, false);
+
+    REQUESTED.store(false, Ordering::SeqCst);
+    hook.set_armed(false);
+    escape(false);
+    // The next fresh press must work even when the release was entirely idle.
+    // Wait for OS input delivery as no message is expected for the idle release.
+    thread::sleep(WAIT);
+    hook.set_armed(true);
+    REQUESTED.store(true, Ordering::SeqCst);
+    press(VK_LCONTROL.0, true);
+    escape(true);
+    check("Ctrl+Escape is not bare Escape", false, false);
+    escape(false);
+    press(VK_LCONTROL.0, false);
+    escape(true);
+    check(
+        "first bare Escape works without a prior active release",
+        true,
+        false,
+    );
+}

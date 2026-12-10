@@ -12,6 +12,8 @@
 mod handler;
 pub mod handy_keys;
 pub mod tauri_impl;
+#[cfg(windows)]
+mod windows_escape;
 
 use log::{debug, error, info, warn};
 use serde::Serialize;
@@ -64,29 +66,34 @@ pub fn init_shortcuts(app: &AppHandle) {
 /// Written synchronously by the coordinator lifecycle, so it always holds the latest request.
 static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(not(target_os = "linux"))]
+enum RegisteredCancel {
+    #[cfg(windows)]
+    WindowsEscape,
+    Shortcut(KeyboardImplementation, ShortcutBinding),
+}
+
 /// The exact backend and binding to remove, even if settings changed in the meantime.
 /// The lock also serializes reconciliation passes.
 #[cfg(not(target_os = "linux"))]
-static CANCEL_REGISTERED: std::sync::Mutex<Option<(KeyboardImplementation, ShortcutBinding)>> =
-    std::sync::Mutex::new(None);
+static CANCEL_REGISTERED: std::sync::Mutex<Option<RegisteredCancel>> = std::sync::Mutex::new(None);
 
 #[cfg(any(windows, test))]
-fn windows_cancel_backend(
-    implementation: KeyboardImplementation,
-    binding: &str,
-) -> KeyboardImplementation {
-    if implementation == KeyboardImplementation::HandyKeys
-        && matches!(
-            binding.trim().to_ascii_lowercase().as_str(),
-            "escape" | "esc"
-        )
-    {
-        // global-hotkey (the Tauri plugin's Windows backend) registers with
-        // MOD_NOREPEAT. The OS, not the lifetime of a HandyKeys HotkeyId,
-        // owns key-repeat suppression across unregister/register.
-        KeyboardImplementation::Tauri
-    } else {
-        implementation
+fn uses_windows_escape(implementation: KeyboardImplementation, binding: &str) -> bool {
+    implementation != KeyboardImplementation::None
+        && (binding.eq_ignore_ascii_case("escape") || binding.eq_ignore_ascii_case("esc"))
+}
+
+#[cfg(windows)]
+pub fn init_windows_escape(app: &AppHandle) {
+    let callback = app
+        .state::<crate::TranscriptionCoordinator>()
+        .windows_escape_sender();
+    match windows_escape::WindowsEscape::start(&CANCEL_REQUESTED, callback) {
+        Ok(escape) => {
+            app.manage(escape);
+        }
+        Err(error) => error!("Failed to initialize Windows Escape input: {error}"),
     }
 }
 
@@ -138,13 +145,17 @@ fn reconcile_cancel_shortcut(app: &AppHandle) {
                 let Some(binding) = settings.bindings.get("cancel").cloned() else {
                     return;
                 };
-                #[cfg(windows)]
-                let implementation = windows_cancel_backend(
-                    settings.keyboard_implementation,
-                    &binding.current_binding,
-                );
-                #[cfg(not(windows))]
                 let implementation = settings.keyboard_implementation;
+                #[cfg(windows)]
+                if uses_windows_escape(implementation, &binding.current_binding) {
+                    if let Some(escape) = app.try_state::<windows_escape::WindowsEscape>() {
+                        escape.set_armed(true);
+                        *registered = Some(RegisteredCancel::WindowsEscape);
+                    } else {
+                        error!("Windows Escape input unavailable; use the visible cancel action");
+                    }
+                    return;
+                }
                 let result = match implementation {
                     KeyboardImplementation::Tauri => {
                         tauri_impl::register_shortcut(app, binding.clone())
@@ -155,11 +166,19 @@ fn reconcile_cancel_shortcut(app: &AppHandle) {
                     KeyboardImplementation::None => return,
                 };
                 match result {
-                    Ok(()) => *registered = Some((implementation, binding)),
+                    Ok(()) => {
+                        *registered = Some(RegisteredCancel::Shortcut(implementation, binding))
+                    }
                     Err(e) => error!("Failed to register cancel shortcut: {e}"),
                 }
             }
-            (false, Some((implementation, binding))) => {
+            #[cfg(windows)]
+            (false, Some(RegisteredCancel::WindowsEscape)) => {
+                app.state::<windows_escape::WindowsEscape>()
+                    .set_armed(false);
+                *registered = None;
+            }
+            (false, Some(RegisteredCancel::Shortcut(implementation, binding))) => {
                 let result = match implementation {
                     KeyboardImplementation::Tauri => {
                         tauri_impl::unregister_shortcut(app, binding.clone())
@@ -1638,24 +1657,18 @@ mod cancel_backend_tests {
     use super::*;
 
     #[test]
-    fn bare_escape_uses_windows_no_repeat_not_a_handy_keys_registration_id() {
+    fn bare_escape_uses_the_continuous_windows_observer_not_a_registration_id() {
         for escape in ["escape", "Esc"] {
-            assert_eq!(
-                windows_cancel_backend(KeyboardImplementation::HandyKeys, escape),
-                KeyboardImplementation::Tauri
-            );
-            assert_eq!(
-                windows_cancel_backend(KeyboardImplementation::Tauri, escape),
-                KeyboardImplementation::Tauri
-            );
-            assert_eq!(
-                windows_cancel_backend(KeyboardImplementation::None, escape),
-                KeyboardImplementation::None
-            );
+            assert!(uses_windows_escape(
+                KeyboardImplementation::HandyKeys,
+                escape
+            ));
+            assert!(uses_windows_escape(KeyboardImplementation::Tauri, escape));
+            assert!(!uses_windows_escape(KeyboardImplementation::None, escape));
         }
-        assert_eq!(
-            windows_cancel_backend(KeyboardImplementation::HandyKeys, "ctrl_right+escape"),
-            KeyboardImplementation::HandyKeys
-        );
+        assert!(!uses_windows_escape(
+            KeyboardImplementation::HandyKeys,
+            "ctrl_right+escape"
+        ));
     }
 }
