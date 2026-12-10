@@ -30,7 +30,10 @@ interface CatalogEntry {
   capabilities: { streaming: boolean; translate: boolean };
 }
 
-/** The models the backend would list, as `ModelInfo`, in overlay rank order. */
+/**
+ * The models the backend would list, in overlay rank order: `info` is the
+ * `ModelInfo` the app receives, `overlay` the Shengxie overlay entry.
+ */
 export const catalogModels = () => {
   const overlay: { models: OverlayEntry[] } = readJson(
     "src-tauri/src/catalog/shengxie.json",
@@ -43,7 +46,7 @@ export const catalogModels = () => {
     .map((entry) => {
       const m = catalog.models.find((c) => c.id === entry.id)!;
       const file = m.files[m.quant];
-      return {
+      const info = {
         id: `${m.repository}/${file.filename}`,
         name: m.name,
         description: m.description,
@@ -64,9 +67,8 @@ export const catalogModels = () => {
         is_custom: false,
         supports_streaming: m.capabilities.streaming,
         supports_language_detection: false,
-        // For the tests only: the overlay entry.
-        overlay: entry,
       };
+      return { info, overlay: entry };
     });
 };
 
@@ -116,14 +118,16 @@ export const installTauriMock = async (
 ) => {
   await page.addInitScript(
     ({ models, settings, downloads }) => {
+      const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v));
       type Args = Record<string, unknown>;
       const w = window as unknown as Record<string, unknown>;
       const log: { cmd: string; args: Args }[] = [];
       const callbacks = new Map<number, (data: unknown) => void>();
       const listeners = new Map<string, number[]>();
       const state = {
-        models: models.map((m) => ({ ...m })),
-        settings: { ...settings },
+        models: clone(models),
+        settings: clone(settings),
+        unhandled: [] as string[],
         pending: new Map<string, (r: unknown) => void>(),
       };
       let nextId = 1;
@@ -133,7 +137,7 @@ export const installTauriMock = async (
       };
       const commands: Record<string, (a: Args) => unknown> = {
         get_app_settings: () => state.settings,
-        get_default_settings: () => state.settings,
+        get_default_settings: () => clone(settings),
         get_available_models: () => state.models,
         get_current_model: () => state.settings.selected_model,
         get_retired_models: () => [],
@@ -156,8 +160,13 @@ export const installTauriMock = async (
         download_model: (a) => {
           const id = a.modelId as string;
           if (downloads === "checksum") {
-            // The backend deletes the bad file and reports the mismatch.
-            const error = `SHA256 mismatch for model ${id}: expected aa, got bb`;
+            // As the backend does: verify, delete the bad file, report it.
+            // Message from verify_sha256 (download.rs), after a mirror fallback.
+            emit("model-verification-started", id);
+            const error =
+              `Download failed from Hugging Face (stalled) and 1 mirror(s); ` +
+              `last mirror error: Download verification failed for model ${id}: ` +
+              `file is corrupt. Please retry.`;
             emit("model-download-failed", { model_id: id, error });
             return Promise.reject(error);
           }
@@ -212,12 +221,19 @@ export const installTauriMock = async (
           }
           if (cmd.startsWith("plugin:event|")) return null;
           const handler = commands[cmd];
-          return handler ? handler(args) : null;
+          if (handler) return handler(args);
+          // Not modelled: resolves to null, and is listed for the tests.
+          state.unhandled.push(cmd);
+          return null;
         },
       };
       w.__shengxieMock = { log, emit, state };
     },
-    { models: catalogModels(), settings: firstRunSettings, ...opts },
+    {
+      models: catalogModels().map((m) => m.info),
+      settings: firstRunSettings,
+      ...opts,
+    },
   );
 };
 

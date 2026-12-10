@@ -9,6 +9,9 @@ import { useOnboardingStore } from "./onboardingStore";
 
 export type { DownloadState };
 
+/** Onboarding's latest download attempt; older ones settle silently. */
+let onboardingAttempt = 0;
+
 /** The shared model catalog, plus onboarding's downloads (which can fail). */
 export const useOnboardingModels = (languages: string[]) => {
   // Grades need a language; Welcome never continues without one.
@@ -40,12 +43,19 @@ export const useOnboardingModels = (languages: string[]) => {
     const info = models.infoFor(model);
     if (!info) return;
     useOnboardingStore.getState().set({ downloadFailed: false });
+    const attempt = ++onboardingAttempt;
     download(info.id).then((ok) => {
       const onboarding = useOnboardingStore.getState();
       const done = useModelStore
         .getState()
         .models.some((m) => m.id === info.id && m.is_downloaded);
-      if (!ok && !done && onboarding.downloadId === model.id)
+      // A cancelled attempt settling after a retry must not mark it failed.
+      if (
+        !ok &&
+        !done &&
+        attempt === onboardingAttempt &&
+        onboarding.downloadId === model.id
+      )
         onboarding.set({ downloadFailed: true });
     });
   };
@@ -59,7 +69,9 @@ export const useOnboardingModels = (languages: string[]) => {
       .cancelDownload(info.id)
       .then((cancelled) => {
         const onboarding = useOnboardingStore.getState();
-        if (cancelled && onboarding.downloadId === model.id)
+        // Unless a retry already started it again.
+        const restarted = info.id in useModelStore.getState().downloadingModels;
+        if (cancelled && !restarted && onboarding.downloadId === model.id)
           onboarding.set({ downloadFailed: true });
       });
   };

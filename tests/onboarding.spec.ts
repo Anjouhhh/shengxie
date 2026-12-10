@@ -12,7 +12,7 @@ import {
 
 test.use({ locale: "zh-CN" });
 
-const recommended = catalogModels().find((m) => m.overlay.recommended)!;
+const recommended = catalogModels().find((m) => m.overlay.recommended)!.info;
 
 /** Welcome, then the model screen. */
 const toModelScreen = async (page: Page) => {
@@ -61,6 +61,7 @@ test("download_cancel_resets", async ({ page }) => {
     downloaded: 50 * 1024 * 1024,
     total: 100 * 1024 * 1024,
     percentage: 50,
+    bytes_per_sec: null,
   });
   await expect(status).toHaveText(`正在下载 ${recommended.name}`);
   await expect(page.getByText(/50(\.0)? MB \/ 100(\.0)? MB/)).toBeVisible();

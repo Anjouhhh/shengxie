@@ -7,6 +7,9 @@ import i18n from "@/i18n";
 import { notify, useNoticeStore } from "@/stores/noticeStore";
 import { isChecksumFailure } from "@/lib/models/downloadState";
 
+/** The latest download attempt per model (see `downloadModel`). */
+const downloadAttempts = new Map<string, number>();
+
 const downloadNoticeKey = (modelId: string) => `model-download:${modelId}`;
 
 export interface DownloadProgress {
@@ -157,6 +160,11 @@ export const useModelStore = create<ModelsStore>()(
     },
 
     downloadModel: async (modelId: string) => {
+      // A cancelled attempt can settle after a retry started; only the
+      // latest attempt for a model may clean up its state.
+      const attempt = (downloadAttempts.get(modelId) ?? 0) + 1;
+      downloadAttempts.set(modelId, attempt);
+      const latest = () => downloadAttempts.get(modelId) === attempt;
       try {
         useNoticeStore.getState().clearLocal(downloadNoticeKey(modelId));
         set({ error: null });
@@ -173,13 +181,14 @@ export const useModelStore = create<ModelsStore>()(
           }),
         );
         const result = await commands.downloadModel(modelId);
-        if (result.status !== "ok") {
+        if (result.status !== "ok" && latest()) {
           // Fallback cleanup in case the model-download-failed event was not received
           // (e.g. listener not yet registered). The event handler is a no-op if it
           // arrives after this cleanup since deleting missing keys is safe.
           set(
             produce((state) => {
               delete state.downloadingModels[modelId];
+              delete state.verifyingModels[modelId];
               delete state.downloadProgress[modelId];
               if (isChecksumFailure(result.error))
                 state.checksumFailedModels[modelId] = true;
@@ -190,12 +199,14 @@ export const useModelStore = create<ModelsStore>()(
       } catch {
         // model-download-failed event won't fire for JS exceptions (e.g. IPC error),
         // so clean up state here to avoid a stuck progress spinner.
-        set(
-          produce((state) => {
-            delete state.downloadingModels[modelId];
-            delete state.downloadProgress[modelId];
-          }),
-        );
+        if (latest())
+          set(
+            produce((state) => {
+              delete state.downloadingModels[modelId];
+              delete state.verifyingModels[modelId];
+              delete state.downloadProgress[modelId];
+            }),
+          );
         return false;
       }
     },
@@ -208,6 +219,7 @@ export const useModelStore = create<ModelsStore>()(
           set(
             produce((state) => {
               delete state.downloadingModels[modelId];
+              delete state.verifyingModels[modelId];
               delete state.downloadProgress[modelId];
             }),
           );

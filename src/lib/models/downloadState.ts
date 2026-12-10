@@ -22,9 +22,13 @@ export type DownloadState =
    */
   | { state: "failed"; reason?: "checksum" };
 
-/** The backend's error for a file whose SHA-256 differs from the catalog. */
+/**
+ * The backend's error for a file whose SHA-256 differs from the catalog
+ * (`CHECKSUM_FAILED` in src-tauri/src/managers/model/download.rs). It may be
+ * wrapped, for example after a mirror fallback.
+ */
 export const isChecksumFailure = (error: string | null | undefined): boolean =>
-  !!error && /sha256 mismatch/i.test(error);
+  !!error && /download verification failed/i.test(error);
 
 /** The parts of the model store a download's state is read from. */
 interface DownloadSources {
