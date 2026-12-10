@@ -1,6 +1,7 @@
 use std::sync::{mpsc, Arc};
 
 use handy_recorder::{AudioChunk, Sink};
+use shengxie_core::gate::{samples_to_ms, CaptureStats};
 
 use crate::audio_toolkit::{
     audio::AudioVisualiser,
@@ -76,6 +77,8 @@ pub struct CapturedAudio {
     pub input_silent: bool,
     /// The detector the recording borrowed, for the next one.
     pub vad: CaptureVad,
+    /// Length and speech content, for the "too short" gate.
+    pub stats: CaptureStats,
 }
 
 /// One recording's consumer of 16 kHz mono audio from handy-recorder. Runs on
@@ -92,6 +95,11 @@ pub struct CaptureSink {
     ready: Option<mpsc::Sender<()>>,
     samples: Vec<f32>,
     heard_sound: bool,
+    /// Real (unpadded) samples the device delivered.
+    received_samples: u64,
+    /// Frames the VAD let through as speech; the speech measure for a
+    /// detector that doesn't count its own voiced frames.
+    speech_chunks: u64,
 }
 
 /// Spectrum window at 16 kHz: 32 ms, near the overlay's ~30 Hz refresh.
@@ -128,6 +136,8 @@ impl CaptureSink {
             ready: Some(ready),
             samples: Vec::new(),
             heard_sound: false,
+            received_samples: 0,
+            speech_chunks: 0,
         }
     }
 
@@ -155,11 +165,35 @@ impl CaptureSink {
                 );
             }
         }
+        let stats = self.stats();
         CapturedAudio {
+            stats,
             samples: self.samples,
             // `ready` is spent on the first chunk, so `None` means audio came.
             input_silent: self.ready.is_none() && !self.heard_sound,
             vad: self.vad,
+        }
+    }
+
+    /// How long the recording was and how much of it the VAD judged speech.
+    /// With VAD disabled nothing measures speech, so all of it counts.
+    fn stats(&self) -> CaptureStats {
+        let rate = constants::WHISPER_SAMPLE_RATE;
+        let capture_ms = samples_to_ms(self.received_samples, rate);
+        let speech_ms = if self.policy == VadPolicy::Disabled {
+            capture_ms
+        } else {
+            let frames = self
+                .vad
+                .detector
+                .voiced_frames()
+                .unwrap_or(self.speech_chunks);
+            let frame_samples = self.vad.frame_samples() as u64;
+            samples_to_ms(frames.saturating_mul(frame_samples), rate)
+        };
+        CaptureStats {
+            capture_ms,
+            speech_ms,
         }
     }
 
@@ -180,6 +214,7 @@ impl Sink for CaptureSink {
 
         // Mono by construction: the recorder mixes down or picks one channel.
         let real = &chunk.samples[..chunk.valid_frames];
+        self.received_samples += real.len() as u64;
         if let Some(levels) = self.visualizer.feed(real) {
             (self.on_levels)(levels);
         }
@@ -197,7 +232,10 @@ impl Sink for CaptureSink {
             .push_frame(chunk.samples)
             .unwrap_or(VadFrame::Speech(chunk.samples))
         {
-            VadFrame::Speech(frame) => Self::emit(&mut self.samples, &self.on_audio, frame),
+            VadFrame::Speech(frame) => {
+                self.speech_chunks += 1;
+                Self::emit(&mut self.samples, &self.on_audio, frame)
+            }
             VadFrame::Noise => {}
         }
     }

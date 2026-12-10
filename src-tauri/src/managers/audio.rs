@@ -13,8 +13,9 @@ use crate::settings::{get_settings, write_settings, AppSettings, VadBackend};
 use crate::utils;
 use handy_recorder::{Channels, EndReason, ErrorKind, Recorder, RecorderConfig, StartError};
 use log::{debug, error, info, trace, warn};
+use shengxie_core::gate::CaptureStats;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
 
@@ -615,6 +616,8 @@ pub struct AudioRecordingManager {
     cached_device: Arc<Mutex<Option<(String, String)>>>,
     /// The last recording was all-zero samples, not just audio without speech.
     last_input_silent: Arc<AtomicBool>,
+    /// Length and speech content of the last stopped recording.
+    last_capture_stats: Arc<Mutex<CaptureStats>>,
 }
 
 impl AudioRecordingManager {
@@ -657,6 +660,7 @@ impl AudioRecordingManager {
             capture_generation: Arc::new(AtomicU64::new(0)),
             cached_device: Arc::new(Mutex::new(None)),
             last_input_silent: Arc::new(AtomicBool::new(false)),
+            last_capture_stats: Arc::new(Mutex::new(CaptureStats::default())),
         };
 
         // Always-on?  Open immediately.
@@ -1081,12 +1085,14 @@ impl AudioRecordingManager {
                 self.return_vad(captured.vad);
                 self.last_input_silent
                     .store(captured.input_silent, Ordering::Release);
+                self.set_capture_stats(captured.stats);
                 captured.samples
             }
             Err(e) => {
                 // The recording and its detector are lost with the sink.
                 error!("Failed to stop recording: {e}");
                 self.last_input_silent.store(false, Ordering::Release);
+                self.set_capture_stats(CaptureStats::default());
                 if e.kind() != ErrorKind::NotRecording {
                     microphone.failed.store(true, Ordering::Release);
                 }
@@ -1339,6 +1345,23 @@ impl AudioRecordingManager {
         self.last_input_silent.load(Ordering::Acquire)
     }
 
+    /// Length and speech content of the last stopped recording, measured
+    /// before the short-clip padding `stop_recording` adds. Read it right
+    /// after `stop_recording`, before another recording can stop.
+    pub fn last_capture_stats(&self) -> CaptureStats {
+        *self
+            .last_capture_stats
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_capture_stats(&self, stats: CaptureStats) {
+        *self
+            .last_capture_stats
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = stats;
+    }
+
     pub fn was_cancelled_since(&self, generation: u64) -> bool {
         self.cancel_generation.load(Ordering::Acquire) != generation
     }
@@ -1381,6 +1404,7 @@ impl AudioRecordingManager {
                     None => {
                         error!("Recorder not available");
                         self.last_input_silent.store(false, Ordering::Release);
+                        self.set_capture_stats(CaptureStats::default());
                         Vec::new()
                     }
                 };

@@ -20,6 +20,9 @@ pub struct SmoothedVad {
     hangover_counter: usize,
     onset_counter: usize,
     in_speech: bool,
+    /// Frames the inner detector judged voiced since the last reset (the
+    /// "too short" gate's speech measure; smoothing doesn't change it).
+    voiced_frames: u64,
 
     temp_out: Vec<f32>,
 }
@@ -40,6 +43,7 @@ impl SmoothedVad {
             hangover_counter: 0,
             onset_counter: 0,
             in_speech: false,
+            voiced_frames: 0,
             temp_out: Vec::new(),
         }
     }
@@ -65,6 +69,9 @@ impl VoiceActivityDetector for SmoothedVad {
 
         // 2. Delegate to the wrapped boolean VAD
         let is_voice = self.inner_vad.is_voice(frame)?;
+        if is_voice {
+            self.voiced_frames += 1;
+        }
         if let Some(last) = self.frame_buffer.back_mut() {
             last.voiced = is_voice;
         }
@@ -159,7 +166,12 @@ impl VoiceActivityDetector for SmoothedVad {
         self.hangover_counter = 0;
         self.onset_counter = 0;
         self.in_speech = false;
+        self.voiced_frames = 0;
         self.temp_out.clear();
+    }
+
+    fn voiced_frames(&self) -> Option<u64> {
+        Some(self.voiced_frames)
     }
 }
 
@@ -233,5 +245,23 @@ mod tests {
         let report = vad.tail_report().unwrap();
         assert_eq!(report.withheld_frames, 2);
         assert_eq!(report.withheld_voiced_frames, 0);
+    }
+
+    /// The gate counts the detector's own voiced frames: pre-roll and
+    /// hangover frames emitted around speech don't add to it, and a reset
+    /// (each new recording) starts it from zero.
+    #[test]
+    fn voiced_frames_count_raw_verdicts_not_smoothing() {
+        let mut vad = smoothed(&[false, true, true, false, false, false], 2);
+        let mut emitted = 0;
+        for v in [0.1, 0.2, 0.3, 0.4, 0.5, 0.6] {
+            if let VadFrame::Speech(out) = vad.push_frame(&frame(v)).unwrap() {
+                emitted += out.len() / 4;
+            }
+        }
+        assert!(emitted > 2, "smoothing emits pre-roll and hangover too");
+        assert_eq!(vad.voiced_frames(), Some(2));
+        vad.reset();
+        assert_eq!(vad.voiced_frames(), Some(0));
     }
 }
