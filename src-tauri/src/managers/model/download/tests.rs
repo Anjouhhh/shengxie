@@ -55,9 +55,14 @@ fn test_verify_sha256_fails_and_deletes_partial_on_mismatch() {
     let result = ModelManager::verify_sha256(&path, Some(wrong_hash), "bad_model");
 
     assert!(result.is_err(), "mismatch must return an error");
+    let message = result.unwrap_err().to_string();
     assert!(
-        result.unwrap_err().to_string().contains("corrupt"),
+        message.contains("corrupt"),
         "error message should mention corruption"
+    );
+    assert!(
+        message.starts_with(super::CHECKSUM_FAILED),
+        "the frontend recognises a checksum failure by this prefix"
     );
     assert!(
         !path.exists(),

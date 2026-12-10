@@ -515,6 +515,13 @@ impl CoordinatorState {
     }
 
     fn on_processing_finished(&mut self) -> Option<Effect> {
+        // Only a pipeline the coordinator is waiting on ends the processing
+        // stage. After a panicked stop the state was reset to Idle; a late
+        // finish from that pipeline must not end a newer recording (#2408).
+        if self.stage != Stage::Processing {
+            debug!("Ignoring pipeline finish: not processing");
+            return None;
+        }
         self.stage = Stage::Idle;
         self.hold = None;
         let pending = self.pending_press.take()?;
@@ -782,7 +789,11 @@ fn run_effect_guarded(app: &AppHandle, state: &mut CoordinatorState, effect: Eff
         state,
         effect,
         |state, effect| run_effect(app, state, effect),
-        || crate::utils::cancel_current_operation(app),
+        || {
+            // Not cancel_current_operation: its queued Cancel would reach the
+            // coordinator after the reset and could end a newer recording.
+            crate::utils::abandon_current_operation(app);
+        },
     );
 }
 
@@ -1399,6 +1410,59 @@ mod tests {
             || panic!("cancel failed too"),
         ));
         assert_eq!(state.stage, Stage::Idle);
+    }
+
+    /// A stop that panics after its pipeline started: the coordinator resets
+    /// to Idle, the next press records, and the old pipeline's late finish
+    /// does not end that new recording.
+    #[test]
+    fn late_finish_after_stop_panic_keeps_new_recording() {
+        let mode = ShortcutActivation::PushToTalk;
+        let mut state = CoordinatorState::new();
+        let t0 = Instant::now();
+
+        let start = state.on_input(input(mode, true), t0).unwrap();
+        assert!(run_effect_isolated(
+            &mut state,
+            start,
+            |state, effect| {
+                if let Effect::Start { binding_id, .. } = effect {
+                    state.on_start_result(&binding_id, true);
+                }
+            },
+            || {}
+        ));
+        assert!(state.on_input(input(mode, false), t0 + ms(800)).is_none());
+        let stop = state.on_grace_expired().expect("the release stops");
+        assert!(matches!(stop, Effect::Stop { .. }));
+        assert_eq!(state.stage, Stage::Processing);
+        assert!(!run_effect_isolated(
+            &mut state,
+            stop,
+            |_, _| panic!("tray icon error after the pipeline was spawned"),
+            || {}
+        ));
+        assert_eq!(state.stage, Stage::Idle);
+
+        let start = state.on_input(input(mode, true), t0 + ms(2_000)).unwrap();
+        assert!(run_effect_isolated(
+            &mut state,
+            start,
+            |state, effect| {
+                if let Effect::Start { binding_id, .. } = effect {
+                    state.on_start_result(&binding_id, true);
+                }
+            },
+            || {}
+        ));
+        assert!(matches!(state.stage, Stage::Recording(_)));
+
+        // The first pipeline finishes late.
+        assert!(state.on_processing_finished().is_none());
+        assert!(
+            matches!(state.stage, Stage::Recording(_)),
+            "a stale finish must not end the new recording"
+        );
     }
 
     #[test]

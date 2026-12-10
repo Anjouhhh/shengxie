@@ -2185,6 +2185,7 @@ impl ModelManager {
                 ));
             }
             let mut completed = false;
+            let mut last_mirror_error = None;
             for mirror in mirrors {
                 info!("Falling back to mirror for {}: {}", model_id, mirror.url);
                 match self
@@ -2209,15 +2210,26 @@ impl ModelManager {
                             "Mirror download failed for {} from {}: {:?}",
                             model_id, mirror.url, e
                         );
+                        last_mirror_error = Some(e);
                     }
                 }
             }
             if !completed {
-                return Err(anyhow::anyhow!(
-                    "Download failed from Hugging Face ({}) and {} mirror(s)",
-                    hf_error,
-                    mirrors.len()
-                ));
+                // Keep the mirror's own reason (a checksum mismatch, say) so
+                // the frontend can tell the user what to do.
+                return Err(match last_mirror_error {
+                    Some(mirror_error) => anyhow::anyhow!(
+                        "Download failed from Hugging Face ({}) and {} mirror(s); last mirror error: {}",
+                        hf_error,
+                        mirrors.len(),
+                        mirror_error
+                    ),
+                    None => anyhow::anyhow!(
+                        "Download failed from Hugging Face ({}) and {} mirror(s)",
+                        hf_error,
+                        mirrors.len()
+                    ),
+                });
             }
         }
 
