@@ -15,6 +15,10 @@ From the repository root in non-elevated PowerShell 7 (`pwsh`):
 ```
 
 After the script prompts, focus the blank window.
+
+The hosted workflow `.github/workflows/e1-hotkey.yml` runs only for pull requests
+from the `t2-e1-hosted` branch; after merge it no longer triggers, so later
+runs use the script above on an arranged machine.
 Only the `Operator` run asks you to press and release the right Alt key once.
 Logs print manager events for the registered binding, not typed text.
 The timing is consumer timing, not proof of which producer fired first.

@@ -4,7 +4,7 @@ Baseline: Shengxie `b7cd0d539b4e3783a4c013dae177dbb748764aca`, `handy-keys` 0.3.
 Hosted runs on `windows-latest` (`win25-vs2026`), injected extended `VK_RMENU` down/up only:
 
 - Before the cleanup change: run [48122574603](https://github.com/Anjouhhh/shengxie/actions/runs/48122574603), PR #3 head `8aef282d9408f28663b5a40d9ae44c589baa9292`, checkout `8d3d568b2b7e1c4948b6106f858966b1bc76f70d` (PR merge ref; same tree `21ec39e6900f8e7eb72f6df52189e95392f26f5c`). Both `SendInput` calls returned `1`; the manager read `Pressed` then `Released`; `probe_exit=0`. First run with the 500 ms settling delay. Raw log: artifact `e1-a-hosted` of that run (a copy with SHA-256 is kept outside the repo in the team's T2 delivery folder).
-- Cleanup revision: [48182900513](https://github.com/Anjouhhh/shengxie/actions/runs/48182900513) (`f1e4be1`, checkout `18d3a93`, same tree) read both edges with the same probe output shape.
+- Cleanup revision: [48182900513](https://github.com/Anjouhhh/shengxie/actions/runs/48182900513) (`f1e4be1`, checkout `18d3a93`; the checkout has the same tree as `f1e4be1`, `447a9f35`, which differs from `8aef282`'s tree above) read both edges with the same probe output shape.
 - Earlier, without the settling delay: [48121902099](https://github.com/Anjouhhh/shengxie/actions/runs/48121902099) (`4abb508`, checkout `47b284f`) and [48122481601](https://github.com/Anjouhhh/shengxie/actions/runs/48122481601) (`4f1163d`, checkout `0948e1e5`) also read both edges.
 - Failure kept on record: [48122322508](https://github.com/Anjouhhh/shengxie/actions/runs/48122322508) (`a39c5d3`, without the settling delay) accepted both injections but the manager read no events.
 
@@ -22,7 +22,7 @@ Hosted runs on `windows-latest` (`win25-vs2026`), injected extended `VK_RMENU` d
 
 | Case                                | Status                                                     | Evidence needed                                                                                                                  |
 | ----------------------------------- | ---------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| a — extended right Alt injection    | Hosted observed both edges once; another run received none | See [probe instructions](probe/README.md); Windows manager must observe pressed/released. This cannot establish edge provenance. |
+| a — extended right Alt injection    | Hosted: both edges in four of five listed runs; one run received none | See [probe instructions](probe/README.md); Windows manager must observe pressed/released. This cannot establish edge provenance. |
 | b — lock vs synthetic release order | Pending interactive Windows                                | Timestamp both original producers; test both event orderings using a controlled event source                                     |
 | c — power broadcasts                | Pending Windows                                            | Timestamp suspend/resume messages and record power model                                                                         |
 | d — elevated foreground             | Pending interactive Windows                                | Observe right Alt down/up, no inference from Linux                                                                               |

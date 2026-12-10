@@ -61,10 +61,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if self.armed {
                     let accepted = (self.send)(true);
                     let error = std::io::Error::last_os_error();
-                    eprintln!(
-                        "cleanup SendInput key_up=true accepted={accepted} last_error={error}"
-                    );
-                    if accepted != 1 {
+                    if accepted == 1 {
+                        eprintln!("cleanup SendInput key_up=true accepted={accepted}");
+                    } else {
+                        // GetLastError is meaningful only when SendInput failed.
+                        eprintln!(
+                            "cleanup SendInput key_up=true accepted={accepted} last_error={error}"
+                        );
                         eprintln!("WARNING: right Alt may still be logically held; press and release right Alt once before continuing.");
                     }
                 }
@@ -92,13 +95,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         thread::sleep(Duration::from_millis(80));
         let up = (held.send)(true);
         let up_error = std::io::Error::last_os_error();
+        if up == 1 {
+            // Disarm before printing: a panic in println! must not trigger a
+            // second, unpaired key-up from the guard.
+            held.armed = false;
+        }
         println!(
             "{}us SendInput key_up=true accepted={up}",
             started.elapsed().as_micros()
         );
-        if up == 1 {
-            held.armed = false;
-        } else {
+        if up != 1 {
             // Leave the guard armed: dropping it retries key-up once and logs it.
             drop(held);
             return Err(format!(
