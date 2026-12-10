@@ -168,7 +168,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
   const saveLanguages = () => {
     if (preview) return;
     const { languages, script } = useOnboardingStore.getState();
-    // Do not overwrite spoken-language or detection preferences during setup.
+    // Language preferences remain unchanged during first launch.
     if (languages.some(isChinese))
       updateSetting("chinese_script", SCRIPT_SETTING[script]);
   };

@@ -1,9 +1,0 @@
-[package]
-name = "shengxie-e1-probe"
-version = "0.1.0"
-edition = "2021"
-publish = false
-
-[target.'cfg(windows)'.dependencies]
-handy-keys = "=0.3.5"
-windows = { version = "0.58", features = ["Win32_UI_Input_KeyboardAndMouse"] }
