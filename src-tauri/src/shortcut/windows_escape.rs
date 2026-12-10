@@ -9,6 +9,9 @@ use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
     UnhookWindowsHookEx, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_UP, MSG, PM_NOREMOVE,
@@ -21,25 +24,21 @@ const VK_ESCAPE: u32 = 0x1b;
 struct EscapeEdge {
     down: bool,
     claimed: bool,
-    modifiers: u16,
 }
 
 impl EscapeEdge {
     // Returns (notify coordinator, suppress delivery to the next hook).
-    fn observe(&mut self, vk: u32, up: bool, alt_down: bool, armed: bool) -> (bool, bool) {
+    // `modified` is read from the system key state at the event, not tracked
+    // from edges: a modifier released on the secure desktop (Win+L, UAC) or in
+    // an elevated window never reaches this hook and would otherwise stick.
+    fn observe(
+        &mut self,
+        vk: u32,
+        up: bool,
+        modified: impl FnOnce() -> bool,
+        armed: bool,
+    ) -> (bool, bool) {
         if vk != VK_ESCAPE {
-            // VK_SHIFT..VK_MENU, left/right Windows and left/right Shift/Ctrl/Alt.
-            let bit = match vk {
-                0x10..=0x12 => 1 << (vk - 0x10),
-                0x5b..=0x5c => 1 << (vk - 0x5b + 3),
-                0xa0..=0xa5 => 1 << (vk - 0xa0 + 5),
-                _ => 0,
-            };
-            if up {
-                self.modifiers &= !bit;
-            } else {
-                self.modifiers |= bit;
-            }
             return (false, false);
         }
         if up {
@@ -51,7 +50,7 @@ impl EscapeEdge {
             return (false, armed && self.claimed);
         }
         self.down = true;
-        self.claimed = armed && self.modifiers == 0 && !alt_down;
+        self.claimed = armed && !modified();
         (self.claimed, self.claimed)
     }
 }
@@ -61,6 +60,14 @@ struct Context {
     requested: &'static AtomicBool,
     edge: EscapeEdge,
     on_press: Box<dyn Fn() + Send>,
+}
+
+/// One read of the asynchronous key state for a fresh Escape down. Earlier
+/// modifier downs have already been processed by the time this hook runs.
+fn modifier_down() -> bool {
+    [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+        .into_iter()
+        .any(|vk| unsafe { GetAsyncKeyState(vk.0.into()) } as u16 & 0x8000 != 0)
 }
 
 thread_local! {
@@ -79,7 +86,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, message: WPARAM, value: LPARA
             let (press, suppress) = context.edge.observe(
                 key.vkCode,
                 key.flags.contains(LLKHF_UP),
-                key.flags.contains(LLKHF_ALTDOWN),
+                || key.flags.contains(LLKHF_ALTDOWN) || modifier_down(),
                 context.armed.load(Ordering::SeqCst) && context.requested.load(Ordering::SeqCst),
             );
             if press {

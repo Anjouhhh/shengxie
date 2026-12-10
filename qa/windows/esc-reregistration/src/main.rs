@@ -17,7 +17,7 @@ fn main() {
     use std::time::{Duration, Instant};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         keybd_event, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, KEYBD_EVENT_FLAGS,
-        KEYEVENTF_KEYUP, VK_ESCAPE, VK_LCONTROL,
+        KEYEVENTF_KEYUP, VK_ESCAPE, VK_LCONTROL, VK_LSHIFT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_REMOVE, WM_HOTKEY};
     use windows_escape::WindowsEscape;
@@ -63,6 +63,7 @@ fn main() {
                 let _ = UnregisterHotKey(None, DOWNSTREAM);
             }
             press(VK_LCONTROL.0, false);
+            press(VK_LSHIFT.0, false);
             escape(false);
         }
     }
@@ -147,4 +148,14 @@ fn main() {
         true,
         false,
     );
+    escape(false);
+    // Modifiers are read from system key state, so Shift is honored here too.
+    // The downstream detector only matches bare Esc; it cannot prove delivery.
+    press(VK_LSHIFT.0, true);
+    escape(true);
+    check("Shift+Escape is not bare Escape", false, false);
+    escape(false);
+    press(VK_LSHIFT.0, false);
+    escape(true);
+    check("bare Escape after Shift release cancels", true, false);
 }
