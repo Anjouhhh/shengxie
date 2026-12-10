@@ -154,11 +154,43 @@ impl TranscriptionBackend for LocalChunks<'_> {
 /// The capabilities of the model a batch runs on, refined with what the
 /// loaded model reported. Unlisted (custom) models count as local.
 fn loaded_caps(model_id: &str, info: &LoadedInfo) -> ModelCaps {
+    caps_after_load(
+        model_id,
+        info.capabilities.max_audio_ms,
+        info.supports_vocabulary,
+        info.capabilities.supports_streaming,
+    )
+}
+
+/// The single rule for a loaded model's capabilities (R4-14), used both by
+/// the batch backend and by the copy kept with the current model: the
+/// catalog declaration (or the local fallback for an unlisted model),
+/// refined with the limit, vocabulary support and streaming support the
+/// engine reported.
+pub(crate) fn caps_after_load(
+    model_id: &str,
+    max_audio_ms: i64,
+    supports_vocabulary: bool,
+    supports_streaming: bool,
+) -> ModelCaps {
     crate::catalog::declared_caps(model_id)
         .cloned()
         .unwrap_or_else(|| ModelCaps::unlisted(model_id))
-        .refine(info.capabilities.max_audio_ms, info.supports_vocabulary)
-        .with_streaming(info.capabilities.supports_streaming)
+        .refine(max_audio_ms, supports_vocabulary)
+        .with_streaming(supports_streaming)
+}
+
+/// What a caller sees for `id`: the loaded capabilities when `id` names the
+/// loaded model, otherwise the catalog declaration. Models the catalog does
+/// not list have no visible capabilities.
+pub(crate) fn visible_caps(id: &str, loaded: Option<&ModelCaps>) -> Option<ModelCaps> {
+    let declared = crate::catalog::declared_caps(id)?;
+    Some(
+        loaded
+            .filter(|loaded| loaded.id == declared.id)
+            .unwrap_or(declared)
+            .clone(),
+    )
 }
 
 /// Same messages as before the interface existed.
@@ -182,6 +214,59 @@ pub(super) fn into_anyhow(e: BackendError) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shengxie_core::model_caps::CapSource;
+
+    /// m1: one rule for loaded capabilities. A listed model keeps its catalog
+    /// identity and takes the reported limit, vocabulary and streaming; an
+    /// unlisted model falls back to a local, never-recommended entry.
+    #[test]
+    fn caps_after_load_refines_listed_and_falls_back_for_unlisted() {
+        for desc in crate::catalog::CATALOG.iter() {
+            let declared = crate::catalog::declared_caps(&desc.id).unwrap();
+            let caps = caps_after_load(&desc.id, 12_345, !declared.vocabulary.unwrap(), true);
+            assert_eq!(caps.source, CapSource::Loaded);
+            assert_eq!(caps.id, declared.id);
+            assert_eq!(caps.rank, declared.rank);
+            assert_eq!(caps.recommended, declared.recommended);
+            assert_eq!(caps.max_audio_ms, 12_345);
+            assert_eq!(caps.vocabulary, Some(!declared.vocabulary.unwrap()));
+            assert_eq!(caps.streaming, Some(true));
+            assert_eq!(caps.requires_network, declared.requires_network);
+        }
+
+        let custom = caps_after_load("custom-local-model", -1, false, false);
+        assert_eq!(custom.source, CapSource::Loaded);
+        assert_eq!(custom.id, "custom-local-model");
+        assert_eq!(
+            custom.max_audio_ms, 0,
+            "a negative report clamps to no limit"
+        );
+        assert_eq!(custom.vocabulary, Some(false));
+        assert!(!custom.recommended);
+        assert!(custom.needs_local_artifact());
+    }
+
+    #[test]
+    fn visible_caps_prefers_the_loaded_model_only_for_itself() {
+        let mut ids = crate::catalog::CATALOG.iter().map(|desc| desc.id.as_str());
+        let loaded_id = ids.next().unwrap();
+        let other_id = ids.next().expect("the catalog lists more than one model");
+        let loaded = caps_after_load(loaded_id, 9_000, true, true);
+
+        let seen = visible_caps(loaded_id, Some(&loaded)).unwrap();
+        assert_eq!(seen, loaded);
+        assert_eq!(seen.source, CapSource::Loaded);
+
+        let other = visible_caps(other_id, Some(&loaded)).unwrap();
+        assert_eq!(&other, crate::catalog::declared_caps(other_id).unwrap());
+        assert_eq!(other.source, CapSource::Declared);
+
+        let nothing_loaded = visible_caps(loaded_id, None).unwrap();
+        assert_eq!(nothing_loaded.source, CapSource::Declared);
+
+        let custom = caps_after_load("custom-local-model", 0, false, false);
+        assert_eq!(visible_caps("custom-local-model", Some(&custom)), None);
+    }
 
     /// The interface changes no error a caller sees: a cancel is still an
     /// `EngineError::Cancelled`, a failure keeps the message it had.

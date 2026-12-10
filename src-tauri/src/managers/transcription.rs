@@ -246,7 +246,7 @@ impl Drop for StreamWorkerGuard {
 
 struct CurrentModel {
     id: String,
-    caps: Option<shengxie_core::model_caps::ModelCaps>,
+    caps: shengxie_core::model_caps::ModelCaps,
 }
 
 #[derive(Clone)]
@@ -670,12 +670,12 @@ impl TranscriptionManager {
             let mut current_model = self.current_model_id.lock().unwrap();
             *current_model = Some(CurrentModel {
                 id: model_id.to_string(),
-                caps: crate::catalog::declared_caps(model_id)
-                    .cloned()
-                    .map(|caps| {
-                        caps.refine(info.capabilities.max_audio_ms, info.supports_vocabulary)
-                            .with_streaming(info.capabilities.supports_streaming)
-                    }),
+                caps: backend::caps_after_load(
+                    model_id,
+                    info.capabilities.max_audio_ms,
+                    info.supports_vocabulary,
+                    info.capabilities.supports_streaming,
+                ),
             });
         }
 
@@ -788,14 +788,8 @@ impl TranscriptionManager {
     }
 
     pub fn model_caps(&self, id: &str) -> Option<shengxie_core::model_caps::ModelCaps> {
-        let declared = crate::catalog::declared_caps(id)?;
         let current = self.current_model_id.lock().unwrap();
-        current
-            .as_ref()
-            .and_then(|m| m.caps.as_ref())
-            .filter(|loaded| loaded.id == declared.id)
-            .cloned()
-            .or_else(|| Some(declared.clone()))
+        backend::visible_caps(id, current.as_ref().map(|m| &m.caps))
     }
 
     /// The compute backend the currently-loaded engine is bound to, for

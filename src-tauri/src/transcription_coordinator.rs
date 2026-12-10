@@ -595,7 +595,7 @@ impl TranscriptionCoordinator {
                             Err(mpsc::RecvTimeoutError::Timeout) => {
                                 let was_locked = state.is_recording_locked();
                                 if let Some(effect) = state.on_grace_expired() {
-                                    run_effect(&app, &mut state, effect);
+                                    run_effect_guarded(&app, &mut state, effect);
                                 }
                                 if !was_locked && state.is_recording_locked() {
                                     emit_recording_phase(&app, RecordingPhase::Locked);
@@ -620,7 +620,7 @@ impl TranscriptionCoordinator {
                             // tap into a hold (#2089).
                             let now = input.received_at;
                             if let Some(effect) = state.on_input(input, now) {
-                                run_effect(&app, &mut state, effect);
+                                run_effect_guarded(&app, &mut state, effect);
                             }
                         }
                         Command::Cancel {
@@ -636,7 +636,7 @@ impl TranscriptionCoordinator {
                         }
                         Command::ProcessingFinished => {
                             if let Some(effect) = state.on_processing_finished() {
-                                run_effect(&app, &mut state, effect);
+                                run_effect_guarded(&app, &mut state, effect);
                             }
                         }
                     }
@@ -647,7 +647,7 @@ impl TranscriptionCoordinator {
                 debug!("Transcription coordinator exited");
             }));
             if let Err(e) = result {
-                error!("Transcription coordinator panicked: {e:?}");
+                error!("Transcription coordinator panicked: {}", panic_message(&*e));
             }
         });
 
@@ -730,6 +730,60 @@ impl TranscriptionCoordinator {
             warn!("Transcription coordinator channel closed");
         }
     }
+}
+
+/// Text of a panic payload. `{:?}` on `Box<dyn Any>` prints only
+/// `Any { .. }`, which hid the cause in upstream #2408.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        text
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text
+    } else {
+        "<non-string panic payload>"
+    }
+}
+
+/// Runs one effect so that a panic inside it (for example in tray, overlay or
+/// other UI work on the start path, upstream #2408) cannot end the
+/// coordinator thread and leave the hotkey dead. On a panic the message is
+/// logged, `recover` abandons whatever the effect had begun, and the state
+/// returns to Idle so the next press starts normally. Returns whether the
+/// effect completed.
+fn run_effect_isolated(
+    state: &mut CoordinatorState,
+    effect: Effect,
+    run: impl FnOnce(&mut CoordinatorState, Effect),
+    recover: impl FnOnce(),
+) -> bool {
+    let outcome =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut *state, effect)));
+    match outcome {
+        Ok(()) => true,
+        Err(payload) => {
+            error!(
+                "Transcription coordinator effect panicked; cancelling and returning to idle: {}",
+                panic_message(&*payload)
+            );
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(recover)) {
+                error!(
+                    "Cancelling after a coordinator panic also panicked: {}",
+                    panic_message(&*payload)
+                );
+            }
+            *state = CoordinatorState::new();
+            false
+        }
+    }
+}
+
+fn run_effect_guarded(app: &AppHandle, state: &mut CoordinatorState, effect: Effect) {
+    run_effect_isolated(
+        state,
+        effect,
+        |state, effect| run_effect(app, state, effect),
+        || crate::utils::cancel_current_operation(app),
+    );
 }
 
 fn run_effect(app: &AppHandle, state: &mut CoordinatorState, effect: Effect) {
@@ -1285,6 +1339,77 @@ mod tests {
     // ---------------------------------------------------------------------
 
     const HOLD_THRESHOLD: Duration = Duration::from_millis(300);
+
+    /// S6 / upstream #2408: a failure on the start path (there, a tray icon
+    /// update returning E_FAIL) must not end the coordinator. The effect
+    /// runner panics the way the tray path did; the coordinator logs it,
+    /// cancels once, returns to Idle, and the next press starts recording.
+    #[test]
+    fn tray_update_failure_no_panic() {
+        let mode = ShortcutActivation::PushToTalk;
+        let mut state = CoordinatorState::new();
+        let t0 = Instant::now();
+        let recovered = std::cell::Cell::new(0);
+
+        let effect = state.on_input(input(mode, true), t0).expect("press starts");
+        assert!(matches!(effect, Effect::Start { .. }));
+        let completed = run_effect_isolated(
+            &mut state,
+            effect,
+            |_, _| panic!("tray icon error: unspecified error (os error -2147467259)"),
+            || recovered.set(recovered.get() + 1),
+        );
+        assert!(!completed);
+        assert_eq!(
+            recovered.get(),
+            1,
+            "the half-started take is cancelled once"
+        );
+        assert_eq!(state.stage, Stage::Idle);
+
+        // The release of the failed take is harmless, and the hotkey still works.
+        let _ = state.on_input(input(mode, false), t0 + ms(100));
+        let _ = state.on_grace_expired();
+        let effect = state
+            .on_input(input(mode, true), t0 + ms(1_000))
+            .expect("the next press starts again");
+        let mut started = false;
+        assert!(run_effect_isolated(
+            &mut state,
+            effect,
+            |state, effect| {
+                if let Effect::Start { binding_id, .. } = effect {
+                    started = true;
+                    state.on_start_result(&binding_id, true);
+                }
+            },
+            || recovered.set(recovered.get() + 1),
+        ));
+        assert!(started);
+        assert_eq!(recovered.get(), 1);
+        assert!(matches!(state.stage, Stage::Recording(_)));
+
+        // A panicking recovery is contained as well.
+        let mut state = CoordinatorState::new();
+        let effect = state.on_input(input(mode, true), t0 + ms(5_000)).unwrap();
+        assert!(!run_effect_isolated(
+            &mut state,
+            effect,
+            |_, _| panic!("start failed"),
+            || panic!("cancel failed too"),
+        ));
+        assert_eq!(state.stage, Stage::Idle);
+    }
+
+    #[test]
+    fn panic_message_shows_string_payloads() {
+        let text = std::panic::catch_unwind(|| panic!("static text")).unwrap_err();
+        assert_eq!(panic_message(&*text), "static text");
+        let owned = std::panic::catch_unwind(|| panic!("formatted {}", 42)).unwrap_err();
+        assert_eq!(panic_message(&*owned), "formatted 42");
+        let other = std::panic::catch_unwind(|| std::panic::panic_any(7_u8)).unwrap_err();
+        assert_eq!(panic_message(&*other), "<non-string panic payload>");
+    }
 
     fn input(mode: ShortcutActivation, is_pressed: bool) -> InputEvent {
         InputEvent {

@@ -322,6 +322,11 @@ pub fn offers_language(identity: &str) -> bool {
     LANGUAGES.contains(identity)
 }
 
+/// Every overlay entry must name a downloadable ASR model in the bundled
+/// upstream catalog. A future cloud provider entry (R4-53, not in V1) has no
+/// such model, so adding one also means changing this function; the
+/// `requiresNetwork` field alone is not enough. Callers decide whether a
+/// download is needed only through `ModelCaps::needs_local_artifact`.
 fn build_catalog(overlay: &Overlay) -> Result<Vec<(ModelDescriptor, ModelCaps)>, String> {
     let mut rows = Vec::with_capacity(overlay.models.len());
     for entry in &overlay.models {

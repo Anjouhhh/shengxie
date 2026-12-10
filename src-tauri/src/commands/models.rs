@@ -174,7 +174,9 @@ pub fn switch_active_model(app: &AppHandle, model_id: &str) -> Result<(), String
         .get_model_info(model_id)
         .ok_or_else(|| format!("Model not found: {}", model_id))?;
 
-    if !model_info.is_downloaded && !crate::catalog::requires_network(model_id) {
+    let needs_artifact =
+        crate::catalog::declared_caps(model_id).is_none_or(|caps| caps.needs_local_artifact());
+    if needs_artifact && !model_info.is_downloaded {
         return Err(format!("Model not downloaded: {}", model_id));
     }
 
