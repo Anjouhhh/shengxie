@@ -1,12 +1,14 @@
 //! The local transcribe-cpp engine behind the backend interface (R4-53).
 //!
-//! A batch transcription opens its backend from [`REGISTRY`] by the model's
-//! capabilities and passes only what those capabilities allow: a whole clip
-//! through [`LocalBatch`], a background job's chunks through
-//! [`LocalChunks`]. These are the interface's only implementations in V1;
-//! there is no network code. A new backend is one implementation plus one
-//! [`REGISTRY`] line plus its overlay entry. The live (streaming) path does
-//! not go through it yet.
+//! A batch transcription of a recording opens its backend from [`REGISTRY`]
+//! by the model's capabilities and passes only what those capabilities
+//! allow; [`LocalBatch`] is the local one. A new backend is one
+//! implementation plus one [`REGISTRY`] line plus its overlay entry; there
+//! is no network code in V1.
+//!
+//! Not through the registry: a background file job's chunks run on
+//! [`LocalChunks`] directly (an accepted exception; T6 removes the job), and
+//! the live (streaming) path does not use the interface yet (T3).
 
 use std::cell::RefCell;
 

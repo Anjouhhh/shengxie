@@ -808,7 +808,11 @@ mod tests {
     fn every_offered_model_has_mirror_fallbacks_with_hashes() {
         // The mirror fallback is the safety net for HF outages and blocked
         // networks; an offered entry without one silently loses that net.
-        for d in CATALOG.iter() {
+        // A network entry (R4-53) has no artifact and so no mirror.
+        for (d, _) in CATALOG_ROWS
+            .iter()
+            .filter(|(_, caps)| caps.needs_local_artifact())
+        {
             let mirrors = mirror_fallbacks(&d.id);
             assert!(!mirrors.is_empty(), "{}: no mirror fallbacks", d.id);
             for m in &mirrors {

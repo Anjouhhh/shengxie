@@ -13,7 +13,10 @@ use crate::model_caps::ModelCaps;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TranscriptionRequest {
     pub audio: Vec<f32>,
-    /// Language hint (ISO code); `None` lets the backend decide.
+    /// The user's language choice as a hint (ISO code); `None` lets the
+    /// backend decide. A backend may refine it (the local engine runs its
+    /// own language plan and detection from the same setting) and reports
+    /// the language it used in [`RunReport`].
     pub language: Option<String>,
     /// Hotwords in priority order. Empty unless the backend's capabilities
     /// say it takes them; build requests with [`TranscriptionRequest::new`].

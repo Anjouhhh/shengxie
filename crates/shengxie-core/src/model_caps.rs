@@ -63,7 +63,8 @@ pub struct EntryDescription {
     pub language_detection: bool,
 }
 
-// `max_audio_seconds` is a finite number from JSON; equality is exact.
+// `Overlay::validate` admits only a finite, non-negative
+// `max_audio_seconds`, so equality is reflexive.
 impl Eq for EntryDescription {}
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -105,7 +106,7 @@ impl std::fmt::Display for OverlayError {
             }
             Self::Description(id) => write!(
                 f,
-                "{id}: a network entry needs its own description, and only a network entry has one"
+                "{id}: a network entry needs a valid description of its own, and only a network entry has one"
             ),
         }
     }
@@ -136,6 +137,10 @@ impl Overlay {
                 return Err(OverlayError::DuplicateRank(m.rank));
             }
             if m.requires_network != m.describes.is_some() {
+                return Err(OverlayError::Description(m.id.clone()));
+            }
+            let limit = m.describes.as_ref().and_then(|d| d.max_audio_seconds);
+            if limit.is_some_and(|secs| !secs.is_finite() || secs < 0.0) {
                 return Err(OverlayError::Description(m.id.clone()));
             }
         }
@@ -462,6 +467,14 @@ mod tests {
             language_detection: false,
         });
         assert_eq!(one(remote.clone()), Ok(()));
+        for bad in [f64::NAN, f64::INFINITY, -1.0] {
+            let mut broken = remote.clone();
+            broken.describes.as_mut().unwrap().max_audio_seconds = Some(bad);
+            assert_eq!(
+                one(broken),
+                Err(OverlayError::Description("model-1".into()))
+            );
+        }
         remote.requires_network = false;
         assert_eq!(
             one(remote),
