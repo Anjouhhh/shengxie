@@ -244,6 +244,7 @@ mod tests {
         Ok(TranscriptionOutput {
             text: t.into(),
             detected_language: Some("zh".into()),
+            ..Default::default()
         })
     }
 

@@ -52,6 +52,42 @@ pub struct TranscriptionOutput {
     pub text: String,
     /// The language the backend detected, if it reported one.
     pub detected_language: Option<String>,
+    /// How the run was set up, for post-processing. A backend that reports
+    /// nothing leaves the default: its own language choice, no hotwords.
+    pub report: RunReport,
+}
+
+/// How a backend ran one request: what post-processing (output language,
+/// fuzzy correction) needs to know, without knowing which backend it was.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunReport {
+    /// The language the run was in; `None` when the backend chose it itself.
+    pub language: Option<String>,
+    /// How [`RunReport::language`] was chosen.
+    pub language_origin: LanguageOrigin,
+    /// The language code the backend was actually told, if any.
+    pub language_hint: Option<String>,
+    /// The languages the backend hears (empty when it did not say).
+    pub languages: Vec<String>,
+    /// The output was translated to English.
+    pub translated: bool,
+    /// The request's hotwords reached the model, so fuzzy correction with
+    /// the same words is not needed.
+    pub hotwords_applied: bool,
+}
+
+/// How a run's language was chosen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LanguageOrigin {
+    /// The user's selected language.
+    Selected,
+    /// The backend decided: its own detection, or its only language.
+    #[default]
+    Model,
+    /// A language detector picked it before the run.
+    Detected,
+    /// Picked without detecting (too little speech, detector unavailable).
+    Fallback,
 }
 
 /// Why a transcription produced no text. Non-exhaustive: a network backend
@@ -90,6 +126,49 @@ pub trait TranscriptionBackend {
         &self,
         request: TranscriptionRequest,
     ) -> Result<TranscriptionOutput, BackendError>;
+}
+
+/// Opens the backend for a model. A registry is a list of these: adding a
+/// provider means adding one implementation and one registry line, never
+/// changing the caller. `C` is whatever the app's backends are built from.
+pub trait BackendFactory<C: ?Sized>: Sync {
+    /// Whether this factory runs models with these capabilities.
+    fn serves(&self, caps: &ModelCaps) -> bool;
+
+    /// The backend for a model with `caps`, ready to transcribe. Anything a
+    /// backend must have first (a loaded engine, a key) is checked here.
+    fn open<'a>(
+        &self,
+        ctx: &'a C,
+        caps: &ModelCaps,
+    ) -> Result<Box<dyn TranscriptionBackend + 'a>, BackendError>;
+}
+
+/// Why no backend could be opened for a model: no registered factory
+/// serves its capabilities.
+pub fn no_backend(caps: &ModelCaps) -> BackendError {
+    BackendError::Failed(format!("No transcription backend for model {}", caps.id))
+}
+
+/// The one batch transcription path every caller uses: the first factory in
+/// `registry` that serves `caps` opens the backend, which gets a request
+/// built against its own capabilities. The caller sees only the neutral
+/// request and output, never which backend ran.
+pub fn transcribe_with<C: ?Sized>(
+    registry: &[&dyn BackendFactory<C>],
+    ctx: &C,
+    caps: &ModelCaps,
+    audio: Vec<f32>,
+    language: Option<String>,
+    custom_words: &[String],
+) -> Result<TranscriptionOutput, BackendError> {
+    let factory = registry
+        .iter()
+        .find(|factory| factory.serves(caps))
+        .ok_or_else(|| no_backend(caps))?;
+    let backend = factory.open(ctx, caps)?;
+    let request = TranscriptionRequest::new(audio, language, custom_words, backend.caps());
+    backend.transcribe(request)
 }
 
 #[cfg(test)]
@@ -141,7 +220,7 @@ mod tests {
             self.seen.borrow_mut().push(request);
             Ok(TranscriptionOutput {
                 text: "ok".into(),
-                detected_language: None,
+                ..Default::default()
             })
         }
     }
@@ -167,6 +246,86 @@ mod tests {
         assert_eq!(
             run(&fake, Vec::new()),
             Err(BackendError::Failed("no audio".into()))
+        );
+    }
+
+    /// Stands in for a local engine with nothing loaded: it only opens once
+    /// a model is loaded, which never happens here.
+    struct NothingLoaded;
+
+    impl BackendFactory<()> for NothingLoaded {
+        fn serves(&self, caps: &ModelCaps) -> bool {
+            caps.needs_local_artifact()
+        }
+        fn open<'a>(
+            &self,
+            _: &'a (),
+            _: &ModelCaps,
+        ) -> Result<Box<dyn TranscriptionBackend + 'a>, BackendError> {
+            Err(BackendError::NotLoaded)
+        }
+    }
+
+    /// A network-shaped stand-in (no network code): answers from memory.
+    struct Remote;
+
+    impl BackendFactory<()> for Remote {
+        fn serves(&self, caps: &ModelCaps) -> bool {
+            caps.requires_network
+        }
+        fn open<'a>(
+            &self,
+            _: &'a (),
+            caps: &ModelCaps,
+        ) -> Result<Box<dyn TranscriptionBackend + 'a>, BackendError> {
+            Ok(Box::new(Fake {
+                caps: caps.clone(),
+                seen: RefCell::new(Vec::new()),
+            }))
+        }
+    }
+
+    fn cloud_caps() -> ModelCaps {
+        let entry: OverlayEntry = serde_json::from_str(
+            r#"{"id":"cloud","rank":9,"recommended":false,"gpuRecommended":false,"vocabulary":true,"requiresNetwork":true}"#,
+        )
+        .unwrap();
+        ModelCaps::declared("cloud", 0, false, &entry)
+    }
+
+    /// R4-53①: the registry picks the backend by capabilities. With no local
+    /// model loaded, a network entry still transcribes through the same
+    /// path; a local entry gets the local factory's own error; a model no
+    /// factory serves gets a plain error, not a local fallback.
+    #[test]
+    fn registry_picks_the_backend_by_caps() {
+        let registry: [&dyn BackendFactory<()>; 2] = [&NothingLoaded, &Remote];
+        let out =
+            transcribe_with(&registry, &(), &cloud_caps(), vec![0.0; 4], None, &words()).unwrap();
+        assert_eq!(out.text, "ok");
+        assert_eq!(out.report, RunReport::default());
+
+        let local = ModelCaps::unlisted("local");
+        assert_eq!(
+            transcribe_with(&registry, &(), &local, vec![0.0; 4], None, &words()),
+            Err(BackendError::NotLoaded)
+        );
+
+        let local_only: [&dyn BackendFactory<()>; 1] = [&NothingLoaded];
+        assert_eq!(
+            transcribe_with(
+                &local_only,
+                &(),
+                &cloud_caps(),
+                vec![0.0; 4],
+                None,
+                &words()
+            ),
+            Err(no_backend(&cloud_caps()))
+        );
+        assert_eq!(
+            no_backend(&cloud_caps()).to_string(),
+            "No transcription backend for model cloud"
         );
     }
 }

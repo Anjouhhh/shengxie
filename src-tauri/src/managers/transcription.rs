@@ -26,7 +26,10 @@ use live::LiveSession;
 use log::{debug, error, info, warn};
 use policy::{batch_decode, live_decode, BatchDecode, ModelTraits};
 use serde::{Deserialize, Serialize};
-use shengxie_core::transcription_backend::TranscriptionBackend;
+use shengxie_core::model_caps::ModelCaps;
+use shengxie_core::transcription_backend::{
+    transcribe_with, BackendFactory, LanguageOrigin, RunReport, TranscriptionOutput,
+};
 use specta::Type;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1041,9 +1044,7 @@ impl TranscriptionManager {
             None => self.decode_batch(audio)?,
         };
         let settings = get_settings(&self.app_handle);
-        let language = outcome
-            .setup
-            .spoken_language(outcome.model_detected_language.as_deref());
+        let language = spoken_language(&outcome.report, outcome.model_detected_language.as_deref());
         let final_result = finish_text(outcome, &settings);
 
         let translation_note = if settings.translate_to_english {
@@ -1079,35 +1080,49 @@ impl TranscriptionManager {
         })
     }
 
-    /// Decode a whole clip with the loaded model, loading it first if a load
-    /// is under way.
+    /// Decode a whole clip in batch on the selected model's backend (R4-53):
+    /// the registry picks it by capabilities, and this caller sees only the
+    /// neutral request and output. Waiting for a model load, the not-loaded
+    /// error, language planning and the cancel mark belong to the local
+    /// backend.
     fn decode_batch(&self, audio: Vec<f32>) -> Result<RunOutcome> {
-        // A cancel from here on (during the model-load wait or chunk planning
-        // included) stops every run of this transcription.
-        let mark = self.engine.cancel_mark();
-        self.touch_activity();
-        let batch = self.batch_context(&audio)?;
-        // R4-53: the run goes through the backend interface, which is told
-        // only what the model's capabilities allow.
-        let local = backend::LocalBatch::new(self, mark, batch);
-        let request = local.request(audio);
-        let output = local.transcribe(request).map_err(backend::into_anyhow)?;
-        Ok(local.into_outcome(output))
+        let settings = get_settings(&self.app_handle);
+        let caps = self.batch_caps(&settings);
+        decode_through(backend::REGISTRY, self, &caps, audio, &settings)
+    }
+
+    /// The capabilities a batch decode picks its backend by: the model in
+    /// use (or the selection), as the catalog declares it. A model the
+    /// catalog does not list is a local custom model.
+    fn batch_caps(&self, settings: &AppSettings) -> ModelCaps {
+        let id = self
+            .get_current_model()
+            .unwrap_or_else(|| settings.selected_model.clone());
+        crate::catalog::declared_caps(&id)
+            .cloned()
+            .unwrap_or_else(|| ModelCaps::unlisted(&id))
     }
 
     /// Waits out any model load, then reads what a batch transcription of
     /// `audio` runs with: the loaded model, the settings, and the language
     /// resolved for it.
     fn batch_context(&self, audio: &[f32]) -> Result<BatchContext> {
+        let (info, settings, active_model) = self
+            .loaded_for_batch()
+            .ok_or_else(|| anyhow::anyhow!("Model is not loaded for transcription."))?;
+        Ok(self.batch_setup(info, settings, active_model, audio))
+    }
+
+    /// Waits out any model load, then reads the loaded model, the settings
+    /// and the model's id. `None` when no model is loaded.
+    fn loaded_for_batch(&self) -> Option<(LoadedInfo, AppSettings, String)> {
         {
             let mut is_loading = self.is_loading.lock().unwrap();
             while *is_loading {
                 is_loading = self.loading_condvar.wait(is_loading).unwrap();
             }
         }
-        let Some(info) = self.engine.loaded() else {
-            return Err(anyhow::anyhow!("Model is not loaded for transcription."));
-        };
+        let info = self.engine.loaded()?;
 
         let settings = get_settings(&self.app_handle);
         // Validate against the model that's actually loaded (which can differ
@@ -1117,14 +1132,26 @@ impl TranscriptionManager {
         let active_model = self
             .get_current_model()
             .unwrap_or_else(|| settings.selected_model.clone());
+        Some((info, settings, active_model))
+    }
+
+    /// The language plan and run setup of a batch transcription of `audio`
+    /// on the loaded model.
+    fn batch_setup(
+        &self,
+        info: LoadedInfo,
+        settings: AppSettings,
+        active_model: String,
+        audio: &[f32],
+    ) -> BatchContext {
         let plan = self.language_plan(&settings, &active_model, &info);
         let setup = self.setup_for(&info, &settings, &plan, audio);
-        Ok(BatchContext {
+        BatchContext {
             info,
             settings,
             active_model,
             setup,
-        })
+        }
     }
 
     /// How a transcription on `model_id` picks its language, decided before
@@ -1222,7 +1249,7 @@ impl TranscriptionManager {
         };
         let (text, model_detected_language) = join_chunks(transcripts);
         Ok(RunOutcome {
-            setup,
+            report: setup.report(),
             text,
             model_detected_language,
         })
@@ -1275,7 +1302,7 @@ pub struct Transcription {
 /// What one transcription decoded (live or in batch), with how its runs were
 /// set up, which post-processing needs to know.
 struct RunOutcome {
-    setup: RunSetup,
+    report: RunReport,
     text: String,
     /// The language the model itself detected, if it reported one.
     model_detected_language: Option<String>,
@@ -1317,20 +1344,117 @@ fn admit_load_with(
 /// post-processed.
 fn finish_text(outcome: RunOutcome, settings: &AppSettings) -> String {
     let RunOutcome {
-        setup,
+        report,
         text,
         model_detected_language,
     } = outcome;
-    let output_language = setup.output_language(settings, model_detected_language);
+    let output_language = output_language(&report, settings, model_detected_language);
     debug!("Output language evidence: {:?}", output_language);
     // Skip fuzzy correction if the model already got the custom words.
     post_process_transcription_text(
         text,
         settings,
-        setup.custom_words_prompted(),
+        report.hotwords_applied,
         &output_language,
-        &setup.languages,
+        &report.languages,
     )
+}
+
+/// The batch decode behind [`TranscriptionManager::decode_batch`], free of
+/// the app handle so it can be tested: the first backend in `registry` that
+/// serves `caps` takes a neutral request (the selected language, the custom
+/// words if its capabilities take them) and its neutral output is the
+/// result. Adding a backend means adding it to the registry, not changing
+/// this function.
+fn decode_through<C: ?Sized>(
+    registry: &[&dyn BackendFactory<C>],
+    ctx: &C,
+    caps: &ModelCaps,
+    audio: Vec<f32>,
+    settings: &AppSettings,
+) -> Result<RunOutcome> {
+    let output = transcribe_with(
+        registry,
+        ctx,
+        caps,
+        audio,
+        requested_language(&settings.selected_language),
+        &settings.custom_words,
+    )
+    .map_err(backend::into_anyhow)?;
+    Ok(RunOutcome::from(output))
+}
+
+/// The user's language choice as a request hint: `None` for auto. A backend
+/// may refine it (the local one runs its language plan from the same
+/// setting) and reports the language it used.
+fn requested_language(selected: &str) -> Option<String> {
+    (selected != "auto" && !selected.is_empty()).then(|| selected.to_string())
+}
+
+impl From<TranscriptionOutput> for RunOutcome {
+    fn from(output: TranscriptionOutput) -> Self {
+        RunOutcome {
+            report: output.report,
+            text: output.text,
+            model_detected_language: output.detected_language,
+        }
+    }
+}
+
+/// The language the runs were in. When the backend decided, the language
+/// it reported (if any).
+fn spoken_language(report: &RunReport, model_detected_language: Option<&str>) -> LanguageDecision {
+    let language = report.language.clone().or_else(|| {
+        model_detected_language
+            .filter(|language| !language.is_empty() && *language != "auto")
+            .map(str::to_string)
+    });
+    LanguageDecision {
+        language,
+        source: report.language_origin.into(),
+    }
+}
+
+/// What the output language is known to be, given the backend's own
+/// detection when it reported one.
+fn output_language(
+    report: &RunReport,
+    settings: &AppSettings,
+    model_detected_language: Option<String>,
+) -> OutputLanguageEvidence {
+    with_model_detected_language(
+        resolve_output_language_evidence(
+            settings,
+            report.language_hint.as_deref(),
+            report.language_origin == LanguageOrigin::Detected,
+            &report.languages,
+            report.translated,
+        ),
+        model_detected_language,
+    )
+}
+
+impl From<LanguageSource> for LanguageOrigin {
+    fn from(source: LanguageSource) -> Self {
+        match source {
+            LanguageSource::Selected => Self::Selected,
+            LanguageSource::Model => Self::Model,
+            LanguageSource::Detected => Self::Detected,
+            LanguageSource::Fallback => Self::Fallback,
+        }
+    }
+}
+
+impl From<LanguageOrigin> for LanguageSource {
+    fn from(origin: LanguageOrigin) -> Self {
+        match origin {
+            LanguageOrigin::Selected => Self::Selected,
+            LanguageOrigin::Model => Self::Model,
+            LanguageOrigin::Detected => Self::Detected,
+            LanguageOrigin::Fallback => Self::Fallback,
+        }
+    }
 }
 
 /// How every run of one transcription (each chunk, or a whole clip) is
@@ -1345,6 +1469,19 @@ struct RunSetup {
 }
 
 impl RunSetup {
+    /// What post-processing needs from this setup, in the form every
+    /// backend reports it.
+    fn report(&self) -> RunReport {
+        RunReport {
+            language: self.language.language.clone(),
+            language_origin: self.language.source.into(),
+            language_hint: self.applied_language_hint.clone(),
+            languages: self.languages.clone(),
+            translated: self.output_was_translated,
+            hotwords_applied: self.custom_words_prompted(),
+        }
+    }
+
     /// Custom words went to the model as vocabulary; skip fuzzy correction.
     fn custom_words_prompted(&self) -> bool {
         !self.run_options.vocabulary.is_empty()
@@ -1353,13 +1490,7 @@ impl RunSetup {
     /// The language the runs were in. When the model decided, the language
     /// it reported (if any).
     fn spoken_language(&self, model_detected_language: Option<&str>) -> LanguageDecision {
-        let mut decision = self.language.clone();
-        if decision.language.is_none() {
-            decision.language = model_detected_language
-                .filter(|language| !language.is_empty() && *language != "auto")
-                .map(str::to_string);
-        }
-        decision
+        spoken_language(&self.report(), model_detected_language)
     }
 
     /// What the output language is known to be, given the model's own
@@ -1369,16 +1500,7 @@ impl RunSetup {
         settings: &AppSettings,
         model_detected_language: Option<String>,
     ) -> OutputLanguageEvidence {
-        with_model_detected_language(
-            resolve_output_language_evidence(
-                settings,
-                self.applied_language_hint.as_deref(),
-                self.language.source == LanguageSource::Detected,
-                &self.languages,
-                self.output_was_translated,
-            ),
-            model_detected_language,
-        )
+        output_language(&self.report(), settings, model_detected_language)
     }
 }
 
@@ -2585,6 +2707,215 @@ mod tests {
                 "{}",
                 model.id
             );
+        }
+    }
+
+    // ── R4-53① (B3): the batch entry point goes through the registry ──
+    // Test-only stand-ins; nothing here opens a connection.
+
+    use shengxie_core::transcription_backend::{
+        BackendError, TranscriptionBackend, TranscriptionRequest,
+    };
+    use std::cell::RefCell;
+
+    /// What the stand-ins record, passed as the registry's context.
+    #[derive(Default)]
+    struct Recorder {
+        opened_local: std::cell::Cell<usize>,
+        seen: RefCell<Vec<TranscriptionRequest>>,
+    }
+
+    /// A local engine with no model loaded: opening it fails, as the real
+    /// one does, before any request is built.
+    struct NothingLoaded;
+
+    impl BackendFactory<Recorder> for NothingLoaded {
+        fn serves(&self, caps: &ModelCaps) -> bool {
+            caps.needs_local_artifact()
+        }
+        fn open<'a>(
+            &self,
+            rec: &'a Recorder,
+            _: &ModelCaps,
+        ) -> std::result::Result<Box<dyn TranscriptionBackend + 'a>, BackendError> {
+            rec.opened_local.set(rec.opened_local.get() + 1);
+            Err(BackendError::NotLoaded)
+        }
+    }
+
+    /// A network-shaped backend with no network code: it answers from
+    /// memory. Registering it is one registry line; `decode_through` and
+    /// `decode_batch` are not changed for it.
+    struct NetworkStub;
+
+    impl BackendFactory<Recorder> for NetworkStub {
+        fn serves(&self, caps: &ModelCaps) -> bool {
+            caps.requires_network
+        }
+        fn open<'a>(
+            &self,
+            rec: &'a Recorder,
+            caps: &ModelCaps,
+        ) -> std::result::Result<Box<dyn TranscriptionBackend + 'a>, BackendError> {
+            Ok(Box::new(StubBackend {
+                caps: caps.clone(),
+                rec,
+            }))
+        }
+    }
+
+    struct StubBackend<'a> {
+        caps: ModelCaps,
+        rec: &'a Recorder,
+    }
+
+    impl TranscriptionBackend for StubBackend<'_> {
+        fn caps(&self) -> &ModelCaps {
+            &self.caps
+        }
+        fn transcribe(
+            &self,
+            request: TranscriptionRequest,
+        ) -> std::result::Result<TranscriptionOutput, BackendError> {
+            if request.audio.len() == 1 {
+                return Err(BackendError::Cancelled);
+            }
+            let report = RunReport {
+                language: request.language.clone(),
+                language_origin: if request.language.is_some() {
+                    LanguageOrigin::Selected
+                } else {
+                    LanguageOrigin::Model
+                },
+                language_hint: request.language.clone(),
+                hotwords_applied: !request.hotwords.is_empty(),
+                ..Default::default()
+            };
+            self.rec.seen.borrow_mut().push(request);
+            Ok(TranscriptionOutput {
+                text: "stub text".into(),
+                detected_language: Some("zh".into()),
+                report,
+            })
+        }
+    }
+
+    fn stub_settings() -> AppSettings {
+        let mut settings = crate::settings::get_default_settings();
+        settings.selected_language = "zh".into();
+        settings.custom_words = vec!["Shengxie".into()];
+        settings
+    }
+
+    /// With no local model loaded, a network entry's batch decode goes
+    /// through the same entry point: a neutral request in (audio, language
+    /// hint, hotwords because its caps take them), a neutral output and
+    /// report out. The local factory is never opened for it.
+    #[test]
+    fn batch_decode_reaches_a_network_backend_with_no_local_model() {
+        let registry: [&dyn BackendFactory<Recorder>; 2] = [&NothingLoaded, &NetworkStub];
+        let rec = Recorder::default();
+        let settings = stub_settings();
+        let caps = crate::catalog::network_entry_caps();
+
+        let Ok(outcome) = decode_through(&registry, &rec, &caps, vec![0.1; 1600], &settings) else {
+            panic!("the network stub transcribes without a local model");
+        };
+        assert_eq!(outcome.text, "stub text");
+        assert_eq!(outcome.model_detected_language.as_deref(), Some("zh"));
+        assert!(outcome.report.hotwords_applied);
+        assert_eq!(
+            spoken_language(&outcome.report, None),
+            LanguageDecision {
+                language: Some("zh".into()),
+                source: LanguageSource::Selected,
+            }
+        );
+        assert_eq!(rec.opened_local.get(), 0);
+        let seen = rec.seen.borrow();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].audio.len(), 1600);
+        assert_eq!(seen[0].language.as_deref(), Some("zh"));
+        assert_eq!(seen[0].hotwords, vec!["Shengxie".to_string()]);
+    }
+
+    /// The same entry point keeps the errors callers always saw: a local
+    /// model with nothing loaded fails with the old message, a cancel stays
+    /// `EngineError::Cancelled`, and a model no backend serves is refused
+    /// rather than run locally.
+    #[test]
+    fn batch_decode_keeps_errors_and_cancel() {
+        let registry: [&dyn BackendFactory<Recorder>; 2] = [&NothingLoaded, &NetworkStub];
+        let rec = Recorder::default();
+        let settings = stub_settings();
+        let local = crate::catalog::declared_caps(&crate::catalog::CATALOG[0].id).unwrap();
+
+        let Err(err) = decode_through(&registry, &rec, local, vec![0.1; 4], &settings) else {
+            panic!("a local model with nothing loaded must fail");
+        };
+        assert_eq!(err.to_string(), "Model is not loaded for transcription.");
+        assert_eq!(rec.opened_local.get(), 1);
+
+        let network = crate::catalog::network_entry_caps();
+        let Err(cancelled) = decode_through(&registry, &rec, &network, vec![0.1; 1], &settings)
+        else {
+            panic!("the stub cancels a one-sample clip");
+        };
+        assert!(matches!(
+            cancelled.downcast_ref::<EngineError>(),
+            Some(EngineError::Cancelled)
+        ));
+
+        let local_only: [&dyn BackendFactory<Recorder>; 1] = [&NothingLoaded];
+        let Err(refused) = decode_through(&local_only, &rec, &network, vec![0.1; 4], &settings)
+        else {
+            panic!("no backend serves a network entry here");
+        };
+        assert_eq!(
+            refused.to_string(),
+            "No transcription backend for model test-network-stub"
+        );
+        assert_eq!(rec.opened_local.get(), 1, "never falls back to local");
+        assert!(rec.seen.borrow().is_empty());
+    }
+
+    /// The shipped registry: every bundled and custom model runs on exactly
+    /// one backend, and V1 has none for a network entry (no network code).
+    #[test]
+    fn shipped_registry_is_local_only() {
+        let serving = |caps: &ModelCaps| {
+            backend::REGISTRY
+                .iter()
+                .filter(|factory| factory.serves(caps))
+                .count()
+        };
+        for desc in crate::catalog::CATALOG.iter() {
+            let caps = crate::catalog::declared_caps(&desc.id).unwrap();
+            assert_eq!(serving(caps), 1, "{}", desc.id);
+        }
+        assert_eq!(serving(&ModelCaps::unlisted("custom-local-model")), 1);
+        assert_eq!(serving(&crate::catalog::network_entry_caps()), 0);
+    }
+
+    #[test]
+    fn requested_language_is_none_for_auto() {
+        assert_eq!(requested_language("auto"), None);
+        assert_eq!(requested_language(""), None);
+        assert_eq!(requested_language("zh"), Some("zh".to_string()));
+    }
+
+    /// The local setup's report carries what post-processing read from the
+    /// setup before, so local results post-process as they did.
+    #[test]
+    fn language_source_round_trips_through_the_report() {
+        for source in [
+            LanguageSource::Selected,
+            LanguageSource::Model,
+            LanguageSource::Detected,
+            LanguageSource::Fallback,
+        ] {
+            let origin: LanguageOrigin = source.into();
+            assert_eq!(LanguageSource::from(origin), source);
         }
     }
 

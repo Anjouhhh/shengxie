@@ -1,69 +1,73 @@
 //! The local transcribe-cpp engine behind the backend interface (R4-53).
 //!
-//! A batch transcription asks [`TranscriptionBackend`] for text and passes
-//! only what the model's capabilities allow: a whole clip through
-//! [`LocalBatch`], a background job's chunks through [`LocalChunks`]. These
-//! are the interface's only implementations in V1; there is no network code.
-//! The live (streaming) path does not go through it yet.
+//! A batch transcription opens its backend from [`REGISTRY`] by the model's
+//! capabilities and passes only what those capabilities allow: a whole clip
+//! through [`LocalBatch`], a background job's chunks through
+//! [`LocalChunks`]. These are the interface's only implementations in V1;
+//! there is no network code. A new backend is one implementation plus one
+//! [`REGISTRY`] line plus its overlay entry. The live (streaming) path does
+//! not go through it yet.
 
 use std::cell::RefCell;
 
 use shengxie_core::model_caps::ModelCaps;
 use shengxie_core::transcription_backend::{
-    hotwords_for, BackendError, TranscriptionBackend, TranscriptionOutput, TranscriptionRequest,
+    hotwords_for, BackendError, BackendFactory, RunReport, TranscriptionBackend,
+    TranscriptionOutput, TranscriptionRequest,
 };
 
 use transcribe_cpp::RunOptions;
 
-use super::{BatchContext, RunOutcome, RunSetup, TranscriptionManager};
+use super::{RunSetup, TranscriptionManager};
 use crate::engine_supervisor::{CancelMark, EngineError, LoadedInfo};
+use crate::settings::AppSettings;
+
+/// Every backend a batch transcription can run on, tried in order; the
+/// first that serves the model's capabilities runs it. The one place a
+/// backend is added.
+pub(super) static REGISTRY: &[&dyn BackendFactory<TranscriptionManager>] = &[&Local];
+
+/// The local engine: every model that runs from a downloaded artifact.
+pub(super) struct Local;
+
+impl BackendFactory<TranscriptionManager> for Local {
+    fn serves(&self, caps: &ModelCaps) -> bool {
+        caps.needs_local_artifact()
+    }
+
+    fn open<'a>(
+        &self,
+        manager: &'a TranscriptionManager,
+        _caps: &ModelCaps,
+    ) -> Result<Box<dyn TranscriptionBackend + 'a>, BackendError> {
+        Ok(Box::new(LocalBatch::open(manager)?))
+    }
+}
 
 /// One batch transcription on the loaded model.
 pub(super) struct LocalBatch<'a> {
     manager: &'a TranscriptionManager,
     mark: CancelMark,
     caps: ModelCaps,
-    language: Option<String>,
-    custom_words: Vec<String>,
-    /// Taken by the run. A chunked run can settle the language on its first
-    /// chunk, so the setup it ends with is put back for post-processing.
-    batch: RefCell<Option<BatchContext>>,
-    setup: RefCell<Option<RunSetup>>,
+    /// Taken by the run.
+    loaded: RefCell<Option<(LoadedInfo, AppSettings, String)>>,
 }
 
 impl<'a> LocalBatch<'a> {
-    pub(super) fn new(
-        manager: &'a TranscriptionManager,
-        mark: CancelMark,
-        batch: BatchContext,
-    ) -> Self {
-        Self {
+    /// Waits out any model load; [`BackendError::NotLoaded`] when no model
+    /// is loaded. A cancel from here on (the load wait and language
+    /// planning included) stops every run of this transcription.
+    fn open(manager: &'a TranscriptionManager) -> Result<Self, BackendError> {
+        let mark = manager.engine.cancel_mark();
+        manager.touch_activity();
+        let (info, settings, active_model) =
+            manager.loaded_for_batch().ok_or(BackendError::NotLoaded)?;
+        Ok(Self {
             manager,
             mark,
-            caps: loaded_caps(&batch.active_model, &batch.info),
-            language: batch.setup.applied_language_hint.clone(),
-            custom_words: batch.settings.custom_words.clone(),
-            batch: RefCell::new(Some(batch)),
-            setup: RefCell::new(None),
-        }
-    }
-
-    /// The request for `audio`: the language already resolved for this
-    /// transcription, and the custom words only if the model takes them.
-    pub(super) fn request(&self, audio: Vec<f32>) -> TranscriptionRequest {
-        TranscriptionRequest::new(audio, self.language.clone(), &self.custom_words, &self.caps)
-    }
-
-    pub(super) fn into_outcome(self, output: TranscriptionOutput) -> RunOutcome {
-        let setup = self
-            .setup
-            .into_inner()
-            .expect("a successful run leaves its setup");
-        RunOutcome {
-            setup,
-            text: output.text,
-            model_detected_language: output.detected_language,
-        }
+            caps: loaded_caps(&active_model, &info),
+            loaded: RefCell::new(Some((info, settings, active_model))),
+        })
     }
 }
 
@@ -76,14 +80,17 @@ impl TranscriptionBackend for LocalBatch<'_> {
         &self,
         request: TranscriptionRequest,
     ) -> Result<TranscriptionOutput, BackendError> {
-        let mut batch = self
-            .batch
+        let (info, settings, active_model) = self
+            .loaded
             .borrow_mut()
             .take()
             .ok_or(BackendError::NotLoaded)?;
-        // The language was resolved with the run setup (detection included);
-        // the request only carries it, so this backend does not re-decide it.
-        debug_assert_eq!(request.language, batch.setup.applied_language_hint);
+        // The local engine runs its own language plan (detection included)
+        // from the same language setting the request's hint came from, and
+        // reports the language it used.
+        let mut batch = self
+            .manager
+            .batch_setup(info, settings, active_model, &request.audio);
         // Self-enforcing: whatever the caller sent, hotwords reach the model
         // only when its capabilities say it takes them.
         batch.setup.run_options.vocabulary = hotwords_for(&self.caps, &request.hotwords);
@@ -91,10 +98,10 @@ impl TranscriptionBackend for LocalBatch<'_> {
             .manager
             .transcribe_cpp(self.mark, batch, request.audio)
             .map_err(from_engine)?;
-        *self.setup.borrow_mut() = Some(outcome.setup);
         Ok(TranscriptionOutput {
             text: outcome.text,
             detected_language: outcome.model_detected_language,
+            report: outcome.report,
         })
     }
 }
@@ -146,6 +153,8 @@ impl TranscriptionBackend for LocalChunks<'_> {
             .map(|transcript| TranscriptionOutput {
                 text: transcript.text,
                 detected_language: transcript.language,
+                // The job post-processes with its own run setup.
+                report: RunReport::default(),
             })
             .map_err(from_engine)
     }

@@ -37,7 +37,34 @@ pub struct OverlayEntry {
     /// entry sets it; absent means false, so existing overlays parse as-is.
     #[serde(default)]
     pub requires_network: bool,
+    /// What a network entry says about itself: it has no upstream catalog
+    /// model to read these from. Required exactly when `requires_network`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub describes: Option<EntryDescription>,
 }
+
+/// A model described by its own overlay entry instead of the upstream
+/// catalog (R4-53: a network backend has no downloadable model there).
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EntryDescription {
+    pub name: String,
+    pub description: String,
+    /// Language codes it transcribes.
+    pub languages: Vec<String>,
+    /// Longest audio in one request; absent = no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_audio_seconds: Option<f64>,
+    #[serde(default)]
+    pub streaming: bool,
+    #[serde(default)]
+    pub translate: bool,
+    #[serde(default)]
+    pub language_detection: bool,
+}
+
+// `max_audio_seconds` is a finite number from JSON; equality is exact.
+impl Eq for EntryDescription {}
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -61,6 +88,9 @@ pub enum OverlayError {
     DuplicateRank(u32),
     /// The recommended slot must be held by exactly one model.
     RecommendedCount(usize),
+    /// A network entry without its own description, or a local entry with
+    /// one (local entries are described by the upstream catalog).
+    Description(String),
 }
 
 impl std::fmt::Display for OverlayError {
@@ -73,6 +103,10 @@ impl std::fmt::Display for OverlayError {
             Self::RecommendedCount(n) => {
                 write!(f, "overlay must recommend exactly one model, found {n}")
             }
+            Self::Description(id) => write!(
+                f,
+                "{id}: a network entry needs its own description, and only a network entry has one"
+            ),
         }
     }
 }
@@ -100,6 +134,9 @@ impl Overlay {
             }
             if !ranks.insert(m.rank) {
                 return Err(OverlayError::DuplicateRank(m.rank));
+            }
+            if m.requires_network != m.describes.is_some() {
+                return Err(OverlayError::Description(m.id.clone()));
             }
         }
         let recommended = self.models.iter().filter(|m| m.recommended).count();
@@ -331,6 +368,7 @@ mod tests {
             language_plan: None,
             attribution: None,
             requires_network: false,
+            describes: None,
         }
     }
 
@@ -391,13 +429,44 @@ mod tests {
 
     #[test]
     fn network_entry_needs_no_local_artifact() {
-        let json = r#"{"models":[{"id":"a","rank":1,"recommended":true,"gpuRecommended":false,"vocabulary":true,"requiresNetwork":true}]}"#;
+        let json = r#"{"models":[{"id":"a","rank":1,"recommended":true,"gpuRecommended":false,"vocabulary":true,"requiresNetwork":true,"describes":{"name":"A","description":"Remote.","languages":["zh"]}}]}"#;
         let overlay = Overlay::parse(json).unwrap();
+        let described = overlay.models[0].describes.as_ref().unwrap();
+        assert_eq!(described.max_audio_seconds, None);
+        assert!(!described.streaming);
         let caps = ModelCaps::declared("a", 0, false, &overlay.models[0]);
         assert!(caps.requires_network);
         assert!(!caps.needs_local_artifact());
         // Loading refines the limits; it never turns a network entry local.
         assert!(caps.refine(0, true).requires_network);
+    }
+
+    /// R4-53①: a network entry describes itself (no upstream model to read
+    /// it from); a local entry must not, so the two never mix.
+    #[test]
+    fn only_network_entries_describe_themselves() {
+        let mut remote = entry(1, true);
+        remote.requires_network = true;
+        let one = |m: OverlayEntry| Overlay { models: vec![m] }.validate();
+        assert_eq!(
+            one(remote.clone()),
+            Err(OverlayError::Description("model-1".into()))
+        );
+        remote.describes = Some(EntryDescription {
+            name: "Remote".into(),
+            description: "Remote.".into(),
+            languages: vec!["zh".into()],
+            max_audio_seconds: None,
+            streaming: false,
+            translate: false,
+            language_detection: false,
+        });
+        assert_eq!(one(remote.clone()), Ok(()));
+        remote.requires_network = false;
+        assert_eq!(
+            one(remote),
+            Err(OverlayError::Description("model-1".into()))
+        );
     }
 
     #[test]

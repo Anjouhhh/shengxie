@@ -20,7 +20,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use once_cell::sync::Lazy;
 use serde::Deserialize;
-use shengxie_core::model_caps::{ModelCaps, Overlay, OverlayEntry};
+use shengxie_core::model_caps::{EntryDescription, ModelCaps, Overlay, OverlayEntry};
 
 use crate::managers::model::{default_quant_file, ModelDescriptor, ModelSource, QuantFile};
 use crate::managers::model_capabilities::{CapabilityProbe, Compatibility};
@@ -322,42 +322,131 @@ pub fn offers_language(identity: &str) -> bool {
     LANGUAGES.contains(identity)
 }
 
-/// Every overlay entry must name a downloadable ASR model in the bundled
-/// upstream catalog. A future cloud provider entry (R4-53, not in V1) has no
-/// such model, so adding one also means changing this function; the
-/// `requiresNetwork` field alone is not enough. Callers decide whether a
-/// download is needed only through `ModelCaps::needs_local_artifact`.
+/// One row per overlay entry. A local entry names a downloadable ASR model in
+/// the bundled upstream catalog, which describes it. A network entry (R4-53;
+/// none in V1) has no such model and carries its own description, so adding
+/// one changes only the overlay. Callers decide whether a download is needed
+/// only through `ModelCaps::needs_local_artifact`.
 fn build_catalog(overlay: &Overlay) -> Result<Vec<(ModelDescriptor, ModelCaps)>, String> {
     let mut rows = Vec::with_capacity(overlay.models.len());
     for entry in &overlay.models {
-        let model = transcription_models()
-            .find(|m| m.id == entry.id && m.is_offered())
-            .ok_or_else(|| {
-                format!(
-                    "{}: overlay entry does not identify an offered ASR model",
-                    entry.id
-                )
-            })?;
-        let descriptor = model.descriptor(entry);
-        let detector = crate::language_detection::policy::requires_language_detector(
-            &crate::language_detection::policy::ModelLanguages {
-                languages: &model.languages,
-                detects: model.capabilities.language_detection,
-                streaming: model.capabilities.streaming,
-            },
-        );
-        let caps = ModelCaps::declared(
-            &entry.id,
-            (model.max_audio_seconds.unwrap_or_default() * 1000.0).round() as i64,
-            model.long_form_strategy.as_deref() == Some("soft-window"),
-            entry,
-        )
-        .with_language_detector(detector)
-        .with_streaming(model.capabilities.streaming);
-        rows.push((descriptor, caps));
+        rows.push(match &entry.describes {
+            Some(described) => described_row(entry, described),
+            None => upstream_row(entry)?,
+        });
     }
     rows.sort_by_key(|(_, caps)| caps.rank);
     Ok(rows)
+}
+
+/// A row from the upstream catalog model the entry names.
+fn upstream_row(entry: &OverlayEntry) -> Result<(ModelDescriptor, ModelCaps), String> {
+    let model = transcription_models()
+        .find(|m| m.id == entry.id && m.is_offered())
+        .ok_or_else(|| {
+            format!(
+                "{}: overlay entry does not identify an offered ASR model",
+                entry.id
+            )
+        })?;
+    let descriptor = model.descriptor(entry);
+    let caps = declared_row_caps(
+        entry,
+        &model.languages,
+        model.capabilities.language_detection,
+        model.capabilities.streaming,
+        model.max_audio_seconds,
+        model.long_form_strategy.as_deref() == Some("soft-window"),
+    );
+    Ok((descriptor, caps))
+}
+
+/// A row from the entry's own description: no artifact, nothing to download.
+fn described_row(entry: &OverlayEntry, d: &EntryDescription) -> (ModelDescriptor, ModelCaps) {
+    let descriptor = ModelDescriptor {
+        id: entry.id.clone(),
+        source: ModelSource::Local,
+        name: d.name.clone(),
+        description: d.description.clone(),
+        caps: CapabilityProbe {
+            verdict: Compatibility::Unknown,
+            display_name: Some(d.name.clone()),
+            architecture: None,
+            variant: None,
+            languages: Some(d.languages.clone()),
+            supports_streaming: Some(d.streaming),
+            supports_translation: Some(d.translate),
+            supports_language_detect: Some(d.language_detection),
+        },
+        files: Vec::new(),
+        default_quant: None,
+        speed_score: 0.0,
+        accuracy_score: 0.0,
+        recommended_rank: Some(entry.rank),
+        recommended: entry.recommended,
+    };
+    let caps = declared_row_caps(
+        entry,
+        &d.languages,
+        d.language_detection,
+        d.streaming,
+        d.max_audio_seconds,
+        false,
+    );
+    (descriptor, caps)
+}
+
+/// Declared capabilities for a row, the same rule whoever describes it.
+fn declared_row_caps(
+    entry: &OverlayEntry,
+    languages: &[String],
+    detects: bool,
+    streaming: bool,
+    max_audio_seconds: Option<f64>,
+    soft_window: bool,
+) -> ModelCaps {
+    let detector = crate::language_detection::policy::requires_language_detector(
+        &crate::language_detection::policy::ModelLanguages {
+            languages,
+            detects,
+            streaming,
+        },
+    );
+    ModelCaps::declared(
+        &entry.id,
+        (max_audio_seconds.unwrap_or_default() * 1000.0).round() as i64,
+        soft_window,
+        entry,
+    )
+    .with_language_detector(detector)
+    .with_streaming(streaming)
+}
+
+/// The overlay a network entry would join, plus that entry: an id no
+/// upstream catalog model has, described by the entry itself. Test data
+/// only; V1 ships no such entry and no network code.
+#[cfg(test)]
+fn overlay_with_network_entry() -> Overlay {
+    let entry: OverlayEntry = serde_json::from_str(
+        r#"{"id":"test-network-stub","rank":99,"recommended":false,"gpuRecommended":false,"vocabulary":true,"requiresNetwork":true,"describes":{"name":"Network stub","description":"Test only.","languages":["zh","en"],"maxAudioSeconds":120,"languageDetection":true}}"#,
+    )
+    .unwrap();
+    let mut overlay = OVERLAY.clone();
+    overlay.models.push(entry);
+    overlay.validate().unwrap();
+    overlay
+}
+
+/// The declared capabilities of that test network entry, built exactly as
+/// a bundled row is.
+#[cfg(test)]
+pub(crate) fn network_entry_caps() -> ModelCaps {
+    build_catalog(&overlay_with_network_entry())
+        .expect("the test overlay builds")
+        .into_iter()
+        .map(|(_, caps)| caps)
+        .find(|caps| caps.requires_network)
+        .expect("the test overlay has a network entry")
 }
 
 static CATALOG_ROWS: Lazy<Vec<(ModelDescriptor, ModelCaps)>> =
@@ -653,6 +742,51 @@ mod tests {
             (m.max_audio_seconds.unwrap_or_default() * 1000.0).round() as i64
         );
         assert_eq!(caps.vocabulary, Some(entry.vocabulary));
+    }
+
+    /// R4-53① (B2): a network entry needs only the overlay. It is not looked
+    /// up in the upstream catalog, has nothing to download, and keeps the
+    /// same capability rules as a local entry.
+    #[test]
+    fn network_entry_needs_only_overlay() {
+        let overlay = overlay_with_network_entry();
+        assert!(!transcription_models().any(|m| m.id == "test-network-stub"));
+        let rows = build_catalog(&overlay).unwrap();
+        assert_eq!(rows.len(), OVERLAY.models.len() + 1);
+        let (desc, caps) = rows
+            .iter()
+            .find(|(_, c)| c.id == "test-network-stub")
+            .unwrap();
+        assert_eq!(desc.id, "test-network-stub");
+        assert_eq!(desc.name, "Network stub");
+        assert!(desc.files.is_empty());
+        assert!(matches!(desc.source, ModelSource::Local));
+        assert!(caps.requires_network);
+        assert!(!caps.needs_local_artifact());
+        assert_eq!(caps.max_audio_ms, 120_000);
+        assert_eq!(caps.vocabulary, Some(true));
+        assert_eq!(caps.streaming, Some(false));
+        assert!(!caps.needs_language_detector, "it detects by itself");
+        // The bundled rows are unchanged by the addition.
+        for (bundled, (_, caps)) in CATALOG_ROWS.iter().zip(rows.iter()) {
+            assert_eq!(&bundled.1, caps);
+        }
+    }
+
+    /// V1 ships the three-model allowlist and no network entry (R3-21,
+    /// R4-13, A6 offline proof unchanged).
+    #[test]
+    fn bundled_overlay_is_offline() {
+        assert_eq!(OVERLAY.models.len(), 3);
+        assert_eq!(CATALOG.len(), 3);
+        for entry in &OVERLAY.models {
+            assert!(!entry.requires_network, "{}", entry.id);
+            assert!(entry.describes.is_none(), "{}", entry.id);
+        }
+        for (_, caps) in CATALOG_ROWS.iter() {
+            assert!(!caps.requires_network, "{}", caps.id);
+            assert!(caps.needs_local_artifact(), "{}", caps.id);
+        }
     }
 
     #[test]
