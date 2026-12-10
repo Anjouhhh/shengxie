@@ -16,16 +16,15 @@ use tauri::{AppHandle, Manager};
 
 static TURNS: DictationTurns = DictationTurns::new();
 /// The ticket of the stop being executed, between the coordinator handing it
-/// over and the action claiming it.
+/// over and the action claiming it. Stop effects run serially on the
+/// coordinator, so no second stop can overwrite this slot.
 static HANDED: Mutex<Option<u64>> = Mutex::new(None);
 
 fn handed() -> std::sync::MutexGuard<'static, Option<u64>> {
     HANDED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Whether a stopped sentence is still being processed. A recording that
-/// starts meanwhile is queued: it records only, and is decoded in batch when
-/// its turn comes, so it never runs a live decode beside the earlier one.
+/// Whether a stopped sentence still owns a turn.
 pub fn is_busy() -> bool {
     !TURNS.is_empty()
 }

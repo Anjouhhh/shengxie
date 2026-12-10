@@ -141,7 +141,8 @@ enum Effect {
 /// Commands processed sequentially by the coordinator thread.
 enum Command {
     Input(InputEvent),
-    Cancel { recording_was_active: bool },
+    Cancel,
+    CancelShortcut { pressed: bool },
     ProcessingFinished { ticket: u64 },
 }
 
@@ -195,6 +196,10 @@ fn classify_ptt_event(
 /// turn (`dictation_turns`); at most `QUEUE_LIMIT` waits behind the one in
 /// progress, and a press beyond that is refused with a notice.
 struct CoordinatorState {
+    // Latched at Start and shared with the action so a recording started
+    // behind another sentence never acquires a live stream of its own.
+    queued_recording: bool,
+    cancel_key_down: bool,
     stage: Stage,
     hold: Option<Hold>,
     last_press: Option<Instant>,
@@ -213,6 +218,8 @@ impl CoordinatorState {
 
     fn starting_at(next_ticket: u64) -> Self {
         Self {
+            queued_recording: false,
+            cancel_key_down: false,
             stage: Stage::Idle,
             hold: None,
             last_press: None,
@@ -246,6 +253,7 @@ impl CoordinatorState {
 
     /// The stage once no recording runs: processing while sentences remain.
     fn settle(&mut self) {
+        self.queued_recording = false;
         self.hold = None;
         self.stage = if self.in_flight.is_empty() {
             Stage::Idle
@@ -409,14 +417,24 @@ impl CoordinatorState {
         None
     }
 
-    /// An explicit cancel ends the recording, if any. Sentences already
-    /// stopped stay in flight until their pipelines report back (the cancel
-    /// makes them end without text).
-    fn on_cancel(&mut self, recording_was_active: bool) {
+    /// Classify on the same thread as Start/Stop, not from the keyboard
+    /// thread's potentially stale snapshot of the microphone or queue.
+    fn on_cancel(&mut self) -> CancelScope {
         self.pending_release = None;
-        if matches!(self.stage, Stage::Recording(_)) || recording_was_active {
+        if matches!(self.stage, Stage::Recording(_)) {
+            let queued = self.queued_recording;
             self.settle();
+            if queued {
+                return CancelScope::QueuedRecording;
+            }
         }
+        CancelScope::All
+    }
+
+    fn on_cancel_key(&mut self, pressed: bool) -> bool {
+        // A repeated key-down must not first cancel B, then cancel A.
+        let was_down = std::mem::replace(&mut self.cancel_key_down, pressed);
+        pressed && !was_down && self.stage != Stage::Idle
     }
 
     /// One sentence's pipeline finished (inserted, or ended without text).
@@ -452,6 +470,7 @@ impl CoordinatorState {
         pressed_at: Instant,
         locked: bool,
     ) -> Effect {
+        self.queued_recording = !self.in_flight.is_empty();
         self.stage = Stage::Recording(binding_id.clone());
         self.hold = Some(Hold { pressed_at, locked });
         Effect::Start {
@@ -465,6 +484,7 @@ impl CoordinatorState {
         self.next_ticket += 1;
         self.in_flight.push(ticket);
         self.stage = Stage::Processing;
+        self.queued_recording = false;
         self.hold = None;
         Effect::Stop {
             binding_id,
@@ -530,19 +550,19 @@ impl TranscriptionCoordinator {
                                 run_effect_guarded(&app, &mut state, effect);
                             }
                         }
-                        Command::Cancel {
-                            recording_was_active,
-                        } => {
-                            // A cancel while transcribing ends the take too.
-                            let busy =
-                                recording_was_active || matches!(state.stage, Stage::Processing);
-                            state.on_cancel(recording_was_active);
-                            if busy {
-                                emit_recording_phase(&app, RecordingPhase::Cancelled);
+                        Command::Cancel => cancel(&app, &mut state),
+                        Command::CancelShortcut { pressed } => {
+                            if state.on_cancel_key(pressed) {
+                                cancel(&app, &mut state);
                             }
                         }
                         Command::ProcessingFinished { ticket } => {
+                            let was_busy = state.stage != Stage::Idle;
                             state.on_processing_finished(ticket);
+                            if was_busy && state.stage == Stage::Idle {
+                                state.cancel_key_down = false;
+                                crate::shortcut::unregister_cancel_shortcut(&app);
+                            }
                         }
                     }
                     if !was_locked && state.is_recording_locked() {
@@ -618,14 +638,16 @@ impl TranscriptionCoordinator {
         }
     }
 
-    pub fn notify_cancel(&self, recording_was_active: bool) {
-        if self
-            .tx
-            .send(Command::Cancel {
-                recording_was_active,
-            })
-            .is_err()
-        {
+    pub fn request_cancel(&self) {
+        self.send_cancel_command(Command::Cancel);
+    }
+
+    pub fn send_cancel_key(&self, pressed: bool) {
+        self.send_cancel_command(Command::CancelShortcut { pressed });
+    }
+
+    fn send_cancel_command(&self, command: Command) {
+        if self.tx.send(command).is_err() {
             warn!("Transcription coordinator channel closed");
         }
     }
@@ -700,13 +722,55 @@ fn run_effect_guarded(app: &AppHandle, state: &mut CoordinatorState, effect: Eff
     );
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CancelScope {
+    QueuedRecording,
+    All,
+}
+
+impl CancelScope {
+    fn apply(self, discard_recording: impl FnOnce(), cancel_all: impl FnOnce()) {
+        match self {
+            Self::QueuedRecording => discard_recording(),
+            Self::All => cancel_all(),
+        }
+    }
+}
+
+fn cancel(app: &AppHandle, state: &mut CoordinatorState) {
+    let was_busy = state.stage != Stage::Idle;
+    let scope = state.on_cancel();
+    let still_processing = state.stage == Stage::Processing;
+    // Keep Escape registered if B alone was discarded and A is still busy.
+    // Unregistration can lose key-up, so clear the latch when unregistering.
+    if !still_processing || scope == CancelScope::All {
+        state.cancel_key_down = false;
+    }
+    // Do not let UI cleanup panics kill the coordinator (nor use a
+    // whole-pipeline recovery to handle a recording-only cancel).
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        scope.apply(
+            || crate::utils::discard_queued_recording(app, still_processing),
+            || crate::utils::abandon_current_operation(app),
+        );
+    })) {
+        error!(
+            "Dictation cancellation panicked: {}",
+            panic_message(&*payload)
+        );
+    }
+    if was_busy {
+        emit_recording_phase(app, RecordingPhase::Cancelled);
+    }
+}
+
 fn run_effect(app: &AppHandle, state: &mut CoordinatorState, effect: Effect) {
     match effect {
         Effect::Start {
             binding_id,
             hotkey_string,
         } => {
-            let started = start(app, &binding_id, &hotkey_string);
+            let started = start(app, &binding_id, &hotkey_string, state.queued_recording);
             state.on_start_result(&binding_id, started);
             if started {
                 emit_recording_phase(app, RecordingPhase::Started);
@@ -737,12 +801,12 @@ fn run_effect(app: &AppHandle, state: &mut CoordinatorState, effect: Effect) {
 
 /// Execute a start effect; returns whether recording actually began, so the
 /// state machine can roll back its optimistic transition on failure.
-fn start(app: &AppHandle, binding_id: &str, hotkey_string: &str) -> bool {
+fn start(app: &AppHandle, binding_id: &str, hotkey_string: &str, queued: bool) -> bool {
     let Some(action) = ACTION_MAP.get(binding_id) else {
         warn!("No action in ACTION_MAP for '{binding_id}'");
         return false;
     };
-    action.start(app, binding_id, hotkey_string);
+    action.start_with_queue(app, binding_id, hotkey_string, queued);
     let recording = app
         .try_state::<Arc<AudioRecordingManager>>()
         .is_some_and(|a| a.is_recording());
@@ -1423,7 +1487,7 @@ mod tests {
         assert!(state.on_grace_expired().is_none());
         assert!(state.is_locked());
 
-        state.on_cancel(true);
+        state.on_cancel();
         assert_eq!(state.stage, Stage::Idle);
         assert!(!state.is_locked());
         assert!(matches!(
@@ -1736,7 +1800,7 @@ mod tests {
             Some(Effect::Start { .. })
         ));
 
-        state.on_cancel(true);
+        assert_eq!(state.on_cancel(), CancelScope::QueuedRecording);
         assert_eq!(state.stage, Stage::Processing);
         assert_eq!(state.in_flight, vec![first]);
 
@@ -1744,17 +1808,107 @@ mod tests {
         assert_eq!(state.stage, Stage::Idle);
     }
 
-    /// Escape while only processing leaves the stage alone: the pipeline
-    /// still reports its finish.
     #[test]
-    fn cancel_during_processing_waits_for_the_pipeline() {
+    fn esc_during_queued_recording_keeps_earlier_sentence() {
+        use crate::actions::{after_stop, AfterStop};
+        use shengxie_core::gate::CaptureStats;
+        use std::cell::Cell;
+
         let mut state = CoordinatorState::new();
         let now = Instant::now();
-        let first = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+        let a = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+        let cancel_generation = Cell::new(0);
+        let generation_at_stop = cancel_generation.get();
 
-        state.on_cancel(false);
+        assert!(matches!(
+            state.on_input(ptt_input(true), now + ms(600)),
+            Some(Effect::Start { .. })
+        ));
+        assert!(state.queued_recording);
+        let b_discarded = Cell::new(false);
+        assert!(state.on_cancel_key(true));
+        state.on_cancel().apply(
+            || b_discarded.set(true),
+            || cancel_generation.set(cancel_generation.get() + 1),
+        );
+        assert!(b_discarded.get());
+        assert!(!state.on_cancel_key(true), "holding Esc cannot cancel A");
+        assert!(!state.on_cancel_key(false));
+        assert!(state.on_input(ptt_input(false), now + ms(700)).is_none());
+        assert!(state.on_grace_expired().is_none());
+        assert_eq!(state.in_flight, [a], "B never gets a pipeline ticket");
+
+        let samples = [0.5; 16];
+        let stats = CaptureStats {
+            capture_ms: 500,
+            speech_ms: 300,
+        };
+        let mut inserted = Vec::new();
+        let mut history = Vec::new();
+        if after_stop(
+            cancel_generation.get() != generation_at_stop,
+            Some(&samples),
+            &stats,
+        ) == AfterStop::Transcribe
+        {
+            inserted.push(a);
+            history.push(a);
+        }
+        state.on_processing_finished(a);
+        assert_eq!(inserted, [a]);
+        assert_eq!(history, [a]);
+        assert_eq!(state.stage, Stage::Idle);
+        assert_ne!(
+            ticket_of(&ptt_sentence(&mut state, now + ms(900), ms(500))),
+            a
+        );
+    }
+
+    #[test]
+    fn esc_while_only_processing_cancels_in_flight() {
+        use crate::actions::{after_stop, AfterStop};
+        use shengxie_core::gate::CaptureStats;
+        use std::cell::Cell;
+
+        let mut state = CoordinatorState::new();
+        let now = Instant::now();
+        let a = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+        let b = ticket_of(&ptt_sentence(&mut state, now + ms(600), ms(500)));
+        let cancel_generation = Cell::new(0);
+        let generations_at_stop = [(a, 0), (b, 0)];
+        assert!(state.on_cancel_key(true));
+        state.on_cancel().apply(
+            || panic!("no recording to discard"),
+            || cancel_generation.set(1),
+        );
         assert_eq!(state.stage, Stage::Processing);
-        state.on_processing_finished(first);
+        assert_eq!(state.in_flight, [a, b]);
+        for (ticket, generation) in generations_at_stop {
+            assert_eq!(
+                after_stop(
+                    cancel_generation.get() != generation,
+                    None,
+                    &CaptureStats::default()
+                ),
+                AfterStop::Cancelled
+            );
+            state.on_processing_finished(ticket);
+        }
+        assert_eq!(state.stage, Stage::Idle);
+    }
+
+    #[test]
+    fn a_queued_take_stays_recording_only_after_the_earlier_sentence_finishes() {
+        let mut state = CoordinatorState::new();
+        let now = Instant::now();
+        let a = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+        assert!(matches!(
+            state.on_input(ptt_input(true), now + ms(600)),
+            Some(Effect::Start { .. })
+        ));
+        state.on_processing_finished(a);
+        assert!(state.queued_recording);
+        assert_eq!(state.on_cancel(), CancelScope::QueuedRecording);
         assert_eq!(state.stage, Stage::Idle);
     }
 
@@ -2024,7 +2178,7 @@ mod tests {
                 state.on_input(ptt_input(true), t0),
                 Some(Effect::Start { .. })
             ));
-            state.on_cancel(true);
+            state.on_cancel();
             assert_eq!(state.stage, Stage::Idle);
         }
 

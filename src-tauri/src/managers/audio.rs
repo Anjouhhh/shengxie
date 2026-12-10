@@ -1449,10 +1449,17 @@ impl AudioRecordingManager {
         self.recording_active.load(Ordering::SeqCst)
     }
 
-    /// Cancel any ongoing recording without returning audio samples
+    /// Cancel capture and mark every stopped dictation as cancelled.
     pub fn cancel_recording(&self) {
-        self.invalidate_recording_readiness();
         self.cancel_generation.fetch_add(1, Ordering::AcqRel);
+        self.discard_current_recording();
+    }
+
+    /// Discard the active capture without invalidating any stopped dictation.
+    /// The coordinator calls this only for a queued take, before its Stop.
+    pub fn discard_current_recording(&self) {
+        self.invalidate_recording_readiness();
+        self.remove_mute();
         let mut state = self.state.lock().unwrap();
 
         match *state {

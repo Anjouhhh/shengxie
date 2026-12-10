@@ -216,33 +216,34 @@ unsafe fn process_integrity_level(
     Ok(*GetSidSubAuthority(sid, count.saturating_sub(1)))
 }
 
-/// Centralized cancellation function that can be called from anywhere in the app.
-/// Handles cancelling both recording and transcription operations and updates UI state.
+/// Queue cancellation with the dictation lifecycle events.
 pub fn cancel_current_operation(app: &AppHandle) {
-    let recording_was_active = abandon_current_operation(app);
-
-    // Notify coordinator so it can keep lifecycle state coherent.
     if let Some(coordinator) = app.try_state::<TranscriptionCoordinator>() {
-        coordinator.notify_cancel(recording_was_active);
+        coordinator.request_cancel();
+    } else {
+        abandon_current_operation(app);
     }
-
-    info!("Operation cancellation completed - returned to idle state");
 }
 
-/// The work of [`cancel_current_operation`] without telling the coordinator:
-/// for the coordinator itself, which resets its own state, so a queued
-/// cancel cannot land on a recording that starts afterwards. Returns whether
-/// a recording was active.
-pub fn abandon_current_operation(app: &AppHandle) -> bool {
+/// Discard a recording without touching the decoder or an earlier sentence.
+pub fn discard_queued_recording(app: &AppHandle, still_processing: bool) {
+    app.state::<Arc<AudioRecordingManager>>()
+        .discard_current_recording();
+    hide_recording_overlay(app);
+    // The overlay and tray belonged to the discarded take; the earlier
+    // pipeline has already lost UI ownership and does not reclaim it.
+    set_tray_state(app, crate::tray::TrayIconState::Idle);
+    if !still_processing {
+        shortcut::unregister_cancel_shortcut(app);
+    }
+}
+
+/// Cancel all work immediately, without sending a command back to the coordinator.
+/// Also used for panic recovery, where the normal per-recording policy cannot apply.
+pub fn abandon_current_operation(app: &AppHandle) {
     info!("Initiating operation cancellation...");
-
-    // Unregister the cancel shortcut asynchronously
     shortcut::unregister_cancel_shortcut(app);
-
-    // Cancel any ongoing recording
-    let audio_manager = app.state::<Arc<AudioRecordingManager>>();
-    let recording_was_active = audio_manager.is_recording();
-    audio_manager.cancel_recording();
+    app.state::<Arc<AudioRecordingManager>>().cancel_recording();
 
     // Abandon any live streaming transcription, and stop a transcription
     // already in progress
@@ -254,12 +255,9 @@ pub fn abandon_current_operation(app: &AppHandle) -> bool {
     set_tray_state(app, crate::tray::TrayIconState::Idle);
     hide_recording_overlay(app);
 
-    // Unload model if immediate unload is enabled. Done before notifying the
-    // coordinator, so a recording started next always loads afresh; it
-    // doesn't wait for the cancelled work, so it never blocks this thread.
+    // Unload model if immediate unload is enabled. A recording started next
+    // always loads afresh; this does not wait for the cancelled work.
     tm.maybe_unload_immediately("cancellation");
-
-    recording_was_active
 }
 
 /// Check if using the Wayland display server protocol
