@@ -6,8 +6,9 @@ import { useShortcutCapture } from "@/hooks/useShortcutCapture";
 import type { OSType } from "@/lib/utils/keyboard";
 import { useOnboardingStore } from "./onboardingStore";
 import { isTooSlow } from "@/lib/models/catalog";
+import { waysFor, type Way } from "./ways";
 
-type Mode = "hold" | "tap";
+type Mode = Way;
 type Phase = "idle" | "listening" | "typing";
 type TakeResult =
   | { kind: "none" }
@@ -21,9 +22,6 @@ type TakeResult =
   | { kind: "silent" }
   /** Sound, but no words in it. */
   | { kind: "noWords" };
-
-/** In the order they're asked for. */
-const WAYS: Mode[] = ["hold", "tap"];
 
 const ADVANCE_MS = 2000;
 const NO_WORDS_MS = 5000;
@@ -44,8 +42,12 @@ export const useTryEngine = ({ os }: { os: OSType }) => {
   const { preview, lessons, setLessons } = useOnboardingStore();
   const shortcut = getSetting("bindings")?.transcribe?.current_binding ?? "";
   const threshold = getSetting("hold_threshold_ms") ?? 300;
+  // Only the ways the configured activation supports, in the order asked for.
+  const ways = waysFor(getSetting("shortcut_activation"));
+  const waysRef = useRef(ways);
+  waysRef.current = ways;
 
-  const todo = WAYS.find((w) => !lessons[w]);
+  const todo = ways.find((w) => !lessons[w]);
 
   /** The current take's way, once known. */
   const [take, setTake] = useState<Mode | null>(null);
@@ -199,7 +201,7 @@ export const useTryEngine = ({ os }: { os: OSType }) => {
           return;
         }
         // The finale does its own high five, so no fives++ here.
-        if (!WAYS.some((w) => w !== way && !before[w])) {
+        if (!waysRef.current.some((w) => w !== way && !before[w])) {
           setResult({ kind: "finale" });
           return;
         }

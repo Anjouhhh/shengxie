@@ -126,7 +126,10 @@
       "retryDownload": "重试下载",
       "cardProgress": "正在下载 {{percent}}%，{{done}} / {{total}}",
       "timeLeft": "还剩 {{time}}",
-      "speedLeft": "{{speed}}，还剩 {{time}}"
+      "speedLeft": "{{speed}}，还剩 {{time}}",
+      "checksumFailed": "校验失败，请重新下载",
+      "checksumDetail": "{{name}} 的文件与清单记录不一致",
+      "cancel": "取消下载"
     },
     "model": {
       "title": "选择语音模型",
@@ -169,7 +172,9 @@
       "pressKeys": "请按下新的按键",
       "addKey": "再加一个按键",
       "cancel": "取消",
-      "tryIt": "亲自试试"
+      "tryIt": "亲自试试",
+      "altGrHint": "需要 AltGr 输入字符的布局请改用 F9。",
+      "useF9": "改用 F9"
     },
     "try": {
       "title": "来试一试吧！",
@@ -201,8 +206,8 @@
     },
     "done": {
       "title": "一切就绪",
-      "subMac": "声写现在位于菜单栏中。在任何应用里按住或轻按 <keys/> 即可说话。",
-      "subTray": "声写现在位于系统托盘中。在任何应用里按住或轻按 <keys/> 即可说话。",
+      "subMac": "声写现在位于菜单栏中。在任何应用里按住 <keys/> 说话，松开文字就出现。",
+      "subTray": "声写现在位于系统托盘中。在任何应用里按住 <keys/> 说话，松开文字就出现。",
       "hint": "这些内容以后可以在“设置”中更改",
       "highFiveLabel": "击掌",
       "atLogin": "登录时启动声写",
