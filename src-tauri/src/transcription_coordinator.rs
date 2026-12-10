@@ -256,6 +256,8 @@ impl CoordinatorState {
         self.queued_recording = false;
         self.hold = None;
         self.stage = if self.in_flight.is_empty() {
+            // The dynamic shortcut can be removed before key-up arrives.
+            self.cancel_key_down = false;
             Stage::Idle
         } else {
             Stage::Processing
@@ -419,12 +421,12 @@ impl CoordinatorState {
 
     /// Classify on the same thread as Start/Stop, not from the keyboard
     /// thread's potentially stale snapshot of the microphone or queue.
-    fn on_cancel(&mut self) -> CancelScope {
+    fn on_cancel(&mut self, source: CancelSource) -> CancelScope {
         self.pending_release = None;
         if matches!(self.stage, Stage::Recording(_)) {
-            let queued = self.queued_recording;
+            let discard_only = source == CancelSource::Shortcut && self.queued_recording;
             self.settle();
-            if queued {
+            if discard_only {
                 return CancelScope::QueuedRecording;
             }
         }
@@ -432,9 +434,14 @@ impl CoordinatorState {
     }
 
     fn on_cancel_key(&mut self, pressed: bool) -> bool {
+        // Registration is asynchronous: ignore late edges after draining, before
+        // they can leave a latch whose key-up may never be delivered.
+        if self.stage == Stage::Idle {
+            return false;
+        }
         // A repeated key-down must not first cancel B, then cancel A.
         let was_down = std::mem::replace(&mut self.cancel_key_down, pressed);
-        pressed && !was_down && self.stage != Stage::Idle
+        pressed && !was_down
     }
 
     /// One sentence's pipeline finished (inserted, or ended without text).
@@ -550,17 +557,16 @@ impl TranscriptionCoordinator {
                                 run_effect_guarded(&app, &mut state, effect);
                             }
                         }
-                        Command::Cancel => cancel(&app, &mut state),
+                        Command::Cancel => cancel(&app, &mut state, CancelSource::Explicit),
                         Command::CancelShortcut { pressed } => {
                             if state.on_cancel_key(pressed) {
-                                cancel(&app, &mut state);
+                                cancel(&app, &mut state, CancelSource::Shortcut);
                             }
                         }
                         Command::ProcessingFinished { ticket } => {
                             let was_busy = state.stage != Stage::Idle;
                             state.on_processing_finished(ticket);
                             if was_busy && state.stage == Stage::Idle {
-                                state.cancel_key_down = false;
                                 crate::shortcut::unregister_cancel_shortcut(&app);
                             }
                         }
@@ -722,6 +728,13 @@ fn run_effect_guarded(app: &AppHandle, state: &mut CoordinatorState, effect: Eff
     );
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CancelSource {
+    Shortcut,
+    /// Explicit app, tray and CLI requests retain whole-pipeline cancellation.
+    Explicit,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum CancelScope {
     QueuedRecording,
@@ -737,21 +750,21 @@ impl CancelScope {
     }
 }
 
-fn cancel(app: &AppHandle, state: &mut CoordinatorState) {
+fn cancel(app: &AppHandle, state: &mut CoordinatorState, source: CancelSource) {
     let was_busy = state.stage != Stage::Idle;
-    let scope = state.on_cancel();
+    let scope = state.on_cancel(source);
     let still_processing = state.stage == Stage::Processing;
-    // Keep Escape registered if B alone was discarded and A is still busy.
-    // Unregistration can lose key-up, so clear the latch when unregistering.
-    if !still_processing || scope == CancelScope::All {
-        state.cancel_key_down = false;
-    }
-    // Do not let UI cleanup panics kill the coordinator (nor use a
-    // whole-pipeline recovery to handle a recording-only cancel).
+    // Keep the registration (and the key latch) until the pipeline drains,
+    // including after a full cancel. Otherwise repeats can cancel twice, and
+    // unregistration can lose the key-up before the drain has finished.
+    // Do not let UI cleanup panics kill the coordinator or skip unregistering.
     if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !still_processing {
+            crate::shortcut::unregister_cancel_shortcut(app);
+        }
         scope.apply(
             || crate::utils::discard_queued_recording(app, still_processing),
-            || crate::utils::abandon_current_operation(app),
+            || crate::utils::cancel_all_dictation_work(app),
         );
     })) {
         error!(
@@ -1487,7 +1500,7 @@ mod tests {
         assert!(state.on_grace_expired().is_none());
         assert!(state.is_locked());
 
-        state.on_cancel();
+        state.on_cancel(CancelSource::Shortcut);
         assert_eq!(state.stage, Stage::Idle);
         assert!(!state.is_locked());
         assert!(matches!(
@@ -1800,7 +1813,10 @@ mod tests {
             Some(Effect::Start { .. })
         ));
 
-        assert_eq!(state.on_cancel(), CancelScope::QueuedRecording);
+        assert_eq!(
+            state.on_cancel(CancelSource::Shortcut),
+            CancelScope::QueuedRecording
+        );
         assert_eq!(state.stage, Stage::Processing);
         assert_eq!(state.in_flight, vec![first]);
 
@@ -1827,7 +1843,7 @@ mod tests {
         assert!(state.queued_recording);
         let b_discarded = Cell::new(false);
         assert!(state.on_cancel_key(true));
-        state.on_cancel().apply(
+        state.on_cancel(CancelSource::Shortcut).apply(
             || b_discarded.set(true),
             || cancel_generation.set(cancel_generation.get() + 1),
         );
@@ -1877,7 +1893,7 @@ mod tests {
         let cancel_generation = Cell::new(0);
         let generations_at_stop = [(a, 0), (b, 0)];
         assert!(state.on_cancel_key(true));
-        state.on_cancel().apply(
+        state.on_cancel(CancelSource::Shortcut).apply(
             || panic!("no recording to discard"),
             || cancel_generation.set(1),
         );
@@ -1908,8 +1924,45 @@ mod tests {
         ));
         state.on_processing_finished(a);
         assert!(state.queued_recording);
-        assert_eq!(state.on_cancel(), CancelScope::QueuedRecording);
+        assert_eq!(
+            state.on_cancel(CancelSource::Shortcut),
+            CancelScope::QueuedRecording
+        );
         assert_eq!(state.stage, Stage::Idle);
+    }
+
+    #[test]
+    fn late_esc_while_idle_does_not_swallow_the_next_recordings_first_esc() {
+        let mut state = CoordinatorState::new();
+        let now = Instant::now();
+        let a = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+        assert!(state.on_cancel_key(true));
+        assert_eq!(state.on_cancel(CancelSource::Shortcut), CancelScope::All);
+        assert!(!state.on_cancel_key(true)); // Hold/repeat while cancelled work drains.
+        state.on_processing_finished(a);
+        assert!(!state.cancel_key_down);
+        assert!(!state.on_cancel_key(true)); // Late edge before unregister; no release.
+        assert!(matches!(
+            state.on_input(ptt_input(true), now + ms(700)),
+            Some(Effect::Start { .. })
+        ));
+        assert!(state.on_cancel_key(true));
+        assert_eq!(state.on_cancel(CancelSource::Shortcut), CancelScope::All);
+    }
+
+    #[test]
+    fn explicit_cancel_remains_global_during_a_queued_recording() {
+        let mut state = CoordinatorState::new();
+        let now = Instant::now();
+        let a = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+        assert!(matches!(
+            state.on_input(ptt_input(true), now + ms(600)),
+            Some(Effect::Start { .. })
+        ));
+        assert!(state.queued_recording);
+        assert_eq!(state.on_cancel(CancelSource::Explicit), CancelScope::All);
+        assert_eq!(state.stage, Stage::Processing);
+        assert_eq!(state.in_flight, [a]);
     }
 
     /// A queued recording whose microphone fails to open rolls back to the
@@ -2178,7 +2231,7 @@ mod tests {
                 state.on_input(ptt_input(true), t0),
                 Some(Effect::Start { .. })
             ));
-            state.on_cancel();
+            state.on_cancel(CancelSource::Shortcut);
             assert_eq!(state.stage, Stage::Idle);
         }
 

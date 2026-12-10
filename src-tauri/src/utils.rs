@@ -216,7 +216,7 @@ unsafe fn process_integrity_level(
     Ok(*GetSidSubAuthority(sid, count.saturating_sub(1)))
 }
 
-/// Queue cancellation with the dictation lifecycle events.
+/// Queue an explicit whole-pipeline cancel with the dictation lifecycle events.
 pub fn cancel_current_operation(app: &AppHandle) {
     if let Some(coordinator) = app.try_state::<TranscriptionCoordinator>() {
         coordinator.request_cancel();
@@ -229,20 +229,28 @@ pub fn cancel_current_operation(app: &AppHandle) {
 pub fn discard_queued_recording(app: &AppHandle, still_processing: bool) {
     app.state::<Arc<AudioRecordingManager>>()
         .discard_current_recording();
+    if !still_processing {
+        // The earlier sentence may have finished while this take was still
+        // recording, in which case its finish guard left the model loaded.
+        app.state::<Arc<TranscriptionManager>>()
+            .maybe_unload_immediately("discarded queued recording");
+    }
     hide_recording_overlay(app);
     // The overlay and tray belonged to the discarded take; the earlier
     // pipeline has already lost UI ownership and does not reclaim it.
     set_tray_state(app, crate::tray::TrayIconState::Idle);
-    if !still_processing {
-        shortcut::unregister_cancel_shortcut(app);
-    }
 }
 
 /// Cancel all work immediately, without sending a command back to the coordinator.
 /// Also used for panic recovery, where the normal per-recording policy cannot apply.
 pub fn abandon_current_operation(app: &AppHandle) {
-    info!("Initiating operation cancellation...");
     shortcut::unregister_cancel_shortcut(app);
+    cancel_all_dictation_work(app);
+}
+
+/// Cancel all capture and decode work; the caller owns shortcut registration.
+pub fn cancel_all_dictation_work(app: &AppHandle) {
+    info!("Initiating operation cancellation...");
     app.state::<Arc<AudioRecordingManager>>().cancel_recording();
 
     // Abandon any live streaming transcription, and stop a transcription
