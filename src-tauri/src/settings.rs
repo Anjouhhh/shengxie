@@ -1133,6 +1133,10 @@ pub fn get_settings(app: &AppHandle) -> AppSettings {
             updated = true;
         }
 
+        if enforce_on_demand_microphone(&mut settings) {
+            updated = true;
+        }
+
         if updated {
             store.set("settings", serde_json::to_value(&settings).unwrap());
         }
@@ -1149,6 +1153,16 @@ pub fn get_settings(app: &AppHandle) -> AppSettings {
     }
 
     settings
+}
+
+/// Shengxie opens the microphone only on demand and closes it as soon as a
+/// recording ends or is cancelled (R4-27). Older stores may still carry the
+/// upstream always-on or lazy-close choices; those are read as on-demand.
+pub(crate) fn enforce_on_demand_microphone(settings: &mut AppSettings) -> bool {
+    let updated = settings.always_on_microphone || settings.lazy_stream_close;
+    settings.always_on_microphone = false;
+    settings.lazy_stream_close = false;
+    updated
 }
 
 /// Supply missing bindings and replace an obsolete lone-Shift binding before
@@ -2002,8 +2016,35 @@ mod tests {
     }
 
     #[test]
+    fn legacy_always_on_and_lazy_close_load_as_on_demand() {
+        let mut stored = default_settings_json();
+        let map = stored.as_object_mut().unwrap();
+        map.insert("always_on_microphone".into(), serde_json::json!(true));
+        map.insert("lazy_stream_close".into(), serde_json::json!(true));
+        let mut settings: AppSettings = serde_json::from_value(stored).unwrap();
+        assert!(settings.always_on_microphone && settings.lazy_stream_close);
+
+        assert!(enforce_on_demand_microphone(&mut settings));
+        assert!(!settings.always_on_microphone);
+        assert!(!settings.lazy_stream_close);
+        assert!(!enforce_on_demand_microphone(&mut settings));
+
+        // Each legacy flag alone is also normalized.
+        for (always_on, lazy) in [(true, false), (false, true)] {
+            let mut settings = get_default_settings();
+            settings.always_on_microphone = always_on;
+            settings.lazy_stream_close = lazy;
+            assert!(enforce_on_demand_microphone(&mut settings));
+            assert!(!settings.always_on_microphone && !settings.lazy_stream_close);
+        }
+    }
+
+    #[test]
     fn shortcut_activation_migration_maps_push_to_talk_true() {
         let mut settings = get_default_settings();
+        // Start away from the PushToTalk default so the assertion proves the
+        // legacy key was migrated.
+        settings.shortcut_activation = ShortcutActivation::HoldOrToggle;
         let raw = serde_json::json!({
             "selected_model": "",
             "push_to_talk": true
@@ -2044,12 +2085,19 @@ mod tests {
 
     #[test]
     fn shortcut_activation_keeps_the_default_without_legacy_key() {
-        let mut settings = get_default_settings();
-        let raw = serde_json::json!({ "selected_model": "" });
+        // Without a legacy key the stored mode is kept as is, whichever it is.
+        for mode in [
+            ShortcutActivation::PushToTalk,
+            ShortcutActivation::Toggle,
+            ShortcutActivation::HoldOrToggle,
+        ] {
+            let mut settings = get_default_settings();
+            settings.shortcut_activation = mode;
+            let raw = serde_json::json!({ "selected_model": "" });
 
-        apply_settings_migrations(&mut settings, &raw);
-        // Shengxie's default is push-to-talk; no legacy key, no change.
-        assert_eq!(settings.shortcut_activation, ShortcutActivation::PushToTalk);
+            apply_settings_migrations(&mut settings, &raw);
+            assert_eq!(settings.shortcut_activation, mode);
+        }
     }
 
     #[test]

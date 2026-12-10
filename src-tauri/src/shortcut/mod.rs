@@ -1412,8 +1412,12 @@ pub fn change_append_trailing_space_setting(app: AppHandle, enabled: bool) -> Re
 #[tauri::command]
 #[specta::specta]
 pub fn change_lazy_stream_close_setting(app: AppHandle, enabled: bool) -> Result<(), String> {
+    // The stream closes as soon as recording stops (R4-27); lazy close is refused.
+    if enabled {
+        return Err("Lazy stream close is not supported".to_string());
+    }
     let mut settings = settings::get_settings(&app);
-    settings.lazy_stream_close = enabled;
+    settings.lazy_stream_close = false;
     settings::write_settings(&app, settings);
     Ok(())
 }

@@ -170,9 +170,13 @@ pub fn open_microphone_privacy_settings() -> Result<(), String> {
 #[tauri::command]
 #[specta::specta]
 pub async fn update_microphone_mode(app: AppHandle, always_on: bool) -> Result<(), String> {
-    // Update settings (fast, stays inline)
+    // Shengxie keeps the microphone on demand only (R4-27); the always-on
+    // choice is not offered and is refused here.
+    if always_on {
+        return Err("Always-on microphone is not supported".to_string());
+    }
     let mut settings = get_settings(&app);
-    settings.always_on_microphone = always_on;
+    settings.always_on_microphone = false;
     write_settings(&app, settings);
 
     // Update the audio manager mode. update_mode can stop/start the cpal stream
