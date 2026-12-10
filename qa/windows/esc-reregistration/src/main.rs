@@ -163,7 +163,8 @@ fn main() {
     // Stand-in for a modifier release lost to the secure desktop or an
     // elevated window: a modifier seen down before arming is forgotten, so it
     // cannot block bare Esc in a later recording. (Trade-off: a modifier that
-    // is genuinely held across arming is also forgotten.)
+    // is genuinely held across arming is also forgotten; Alt excepted, since
+    // Windows reports a held Alt through LLKHF_ALTDOWN.)
     REQUESTED.store(false, Ordering::SeqCst);
     hook.set_armed(false);
     press(VK_LSHIFT.0, true);
@@ -173,6 +174,24 @@ fn main() {
     escape(true);
     check(
         "modifier state from before arming is forgotten",
+        true,
+        false,
+    );
+    escape(false);
+    press(VK_LSHIFT.0, false);
+    thread::sleep(WAIT);
+
+    // A modifier release lost while armed, then disarm/rearm with no keystroke
+    // in between (recording stopped and restarted by mouse): still forgotten.
+    press(VK_LSHIFT.0, true);
+    thread::sleep(WAIT); // Shift down is observed while armed.
+    REQUESTED.store(false, Ordering::SeqCst);
+    hook.set_armed(false);
+    hook.set_armed(true);
+    REQUESTED.store(true, Ordering::SeqCst);
+    escape(true);
+    check(
+        "modifier held while armed is forgotten after keyless rearm",
         true,
         false,
     );

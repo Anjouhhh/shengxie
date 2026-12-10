@@ -4,7 +4,7 @@
 //! unregister/register. Observe on one hook and only claim Escape while armed.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
@@ -23,18 +23,30 @@ struct EscapeEdge {
     claimed: bool,
     modifiers: u16,
     was_armed: bool,
+    seen_arm: u64,
 }
 
 impl EscapeEdge {
     // Returns (notify coordinator, suppress delivery to the next hook).
-    fn observe(&mut self, vk: u32, up: bool, alt_down: bool, armed: bool) -> (bool, bool) {
+    fn observe(
+        &mut self,
+        vk: u32,
+        up: bool,
+        alt_down: bool,
+        armed: bool,
+        arm: u64,
+    ) -> (bool, bool) {
         // Modifier state is tracked from edges, never polled (handy-keys keeps
         // swallowed keys out of the async key state). A release on the secure
         // desktop (Win+L, UAC) or in an elevated window never reaches this
         // hook, so forget modifiers whenever cancellation becomes armed: a lost
-        // release can then block bare Esc for at most the current arm.
-        if armed && !self.was_armed {
+        // release can then block bare Esc for at most the current arm. `arm`
+        // counts set_armed(true) calls, so a disarm/rearm with no keystroke in
+        // between (e.g. a recording started by mouse) still resets. Alt is
+        // also gated by LLKHF_ALTDOWN, which Windows keeps for a held Alt.
+        if armed && (!self.was_armed || arm != self.seen_arm) {
             self.modifiers = 0;
+            self.seen_arm = arm;
         }
         self.was_armed = armed;
         if vk != VK_ESCAPE {
@@ -68,6 +80,7 @@ impl EscapeEdge {
 
 struct Context {
     armed: Arc<AtomicBool>,
+    arm: Arc<AtomicU64>,
     requested: &'static AtomicBool,
     edge: EscapeEdge,
     on_press: Box<dyn Fn() + Send>,
@@ -91,6 +104,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, message: WPARAM, value: LPARA
                 key.flags.contains(LLKHF_UP),
                 key.flags.contains(LLKHF_ALTDOWN),
                 context.armed.load(Ordering::SeqCst) && context.requested.load(Ordering::SeqCst),
+                context.arm.load(Ordering::SeqCst),
             );
             if press {
                 // The only production callback sends a coordinator message;
@@ -110,6 +124,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, message: WPARAM, value: LPARA
 /// keystrokes are recorded. Arming changes capture behavior, not hook identity.
 pub(super) struct WindowsEscape {
     armed: Arc<AtomicBool>,
+    arm: Arc<AtomicU64>,
     thread_id: u32,
     worker: Option<JoinHandle<()>>,
 }
@@ -121,6 +136,8 @@ impl WindowsEscape {
     ) -> Result<Self, String> {
         let armed = Arc::new(AtomicBool::new(false));
         let worker_armed = Arc::clone(&armed);
+        let arm = Arc::new(AtomicU64::new(0));
+        let worker_arm = Arc::clone(&arm);
         let (ready, result) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("dictation-escape".into())
@@ -128,6 +145,7 @@ impl WindowsEscape {
                 CONTEXT.with(|context| {
                     *context.borrow_mut() = Some(Context {
                         armed: worker_armed,
+                        arm: worker_arm,
                         requested,
                         edge: EscapeEdge::default(),
                         on_press: Box::new(on_press),
@@ -162,12 +180,17 @@ impl WindowsEscape {
         let thread_id = result.recv().map_err(|error| error.to_string())??;
         Ok(Self {
             armed,
+            arm,
             thread_id,
             worker: Some(worker),
         })
     }
 
     pub(super) fn set_armed(&self, armed: bool) {
+        if armed {
+            // Bump before arming so any key seen armed also sees the new arm.
+            self.arm.fetch_add(1, Ordering::SeqCst);
+        }
         self.armed.store(armed, Ordering::SeqCst);
     }
 }
