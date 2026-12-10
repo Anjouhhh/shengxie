@@ -82,6 +82,7 @@ struct Context {
     armed: Arc<AtomicBool>,
     arm: Arc<AtomicU64>,
     requested: &'static AtomicBool,
+    epoch: &'static AtomicU64,
     edge: EscapeEdge,
     on_press: Box<dyn Fn() + Send>,
 }
@@ -104,7 +105,12 @@ unsafe extern "system" fn keyboard_hook(code: i32, message: WPARAM, value: LPARA
                 key.flags.contains(LLKHF_UP),
                 key.flags.contains(LLKHF_ALTDOWN),
                 context.armed.load(Ordering::SeqCst) && context.requested.load(Ordering::SeqCst),
-                context.arm.load(Ordering::SeqCst),
+                // Both counters only grow, so the sum changes whenever either
+                // a backend arm or a lifecycle request (even a coalesced one) happens.
+                context
+                    .arm
+                    .load(Ordering::SeqCst)
+                    .wrapping_add(context.epoch.load(Ordering::SeqCst)),
             );
             if press {
                 // The only production callback sends a coordinator message;
@@ -132,6 +138,7 @@ pub(super) struct WindowsEscape {
 impl WindowsEscape {
     pub(super) fn start(
         requested: &'static AtomicBool,
+        epoch: &'static AtomicU64,
         on_press: impl Fn() + Send + 'static,
     ) -> Result<Self, String> {
         let armed = Arc::new(AtomicBool::new(false));
@@ -147,6 +154,7 @@ impl WindowsEscape {
                         armed: worker_armed,
                         arm: worker_arm,
                         requested,
+                        epoch,
                         edge: EscapeEdge::default(),
                         on_press: Box::new(on_press),
                     });

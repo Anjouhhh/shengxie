@@ -10,7 +10,7 @@ mod windows_escape;
 #[cfg(windows)]
 fn main() {
     use std::sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     };
     use std::thread;
@@ -23,6 +23,7 @@ fn main() {
     use windows_escape::WindowsEscape;
 
     static REQUESTED: AtomicBool = AtomicBool::new(false);
+    static EPOCH: AtomicU64 = AtomicU64::new(0);
     const DOWNSTREAM: i32 = 1;
     const WAIT: Duration = Duration::from_millis(150);
 
@@ -73,7 +74,7 @@ fn main() {
     unsafe { RegisterHotKey(None, DOWNSTREAM, HOT_KEY_MODIFIERS(0), VK_ESCAPE.0.into()) }
         .expect("register downstream Escape detector");
     let (tx, rx) = mpsc::channel();
-    let hook = WindowsEscape::start(&REQUESTED, move || {
+    let hook = WindowsEscape::start(&REQUESTED, &EPOCH, move || {
         let _ = tx.send(());
     })
     .expect("install production Escape hook");
@@ -185,13 +186,34 @@ fn main() {
     // in between (recording stopped and restarted by mouse): still forgotten.
     press(VK_LSHIFT.0, true);
     thread::sleep(WAIT); // Shift down is observed while armed.
+
+    // Production order: stop request, its reconcile, start request, its reconcile.
     REQUESTED.store(false, Ordering::SeqCst);
     hook.set_armed(false);
-    hook.set_armed(true);
+    EPOCH.fetch_add(1, Ordering::SeqCst);
     REQUESTED.store(true, Ordering::SeqCst);
+    hook.set_armed(true);
     escape(true);
     check(
         "modifier held while armed is forgotten after keyless rearm",
+        true,
+        false,
+    );
+    escape(false);
+    press(VK_LSHIFT.0, false);
+    thread::sleep(WAIT);
+
+    // Same, but both reconcile passes coalesce (both see the start request),
+    // so the backend is never disarmed or re-armed: the lifecycle epoch still
+    // forgets the modifier.
+    press(VK_LSHIFT.0, true);
+    thread::sleep(WAIT);
+    REQUESTED.store(false, Ordering::SeqCst);
+    EPOCH.fetch_add(1, Ordering::SeqCst);
+    REQUESTED.store(true, Ordering::SeqCst);
+    escape(true);
+    check(
+        "modifier held while armed is forgotten after coalesced restart",
         true,
         false,
     );

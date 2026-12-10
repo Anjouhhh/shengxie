@@ -18,7 +18,7 @@ mod windows_escape;
 use log::{debug, error, info, warn};
 use serde::Serialize;
 use specta::Type;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tauri::{AppHandle, Emitter, Manager};
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -66,6 +66,11 @@ pub fn init_shortcuts(app: &AppHandle) {
 /// Written synchronously by the coordinator lifecycle, so it always holds the latest request.
 static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+/// Bumped synchronously on every cancel request, before `CANCEL_REQUESTED`.
+/// Reconcile passes may coalesce a quick stop/start into no backend call, so
+/// the Windows Escape hook also reads this to forget modifiers on every start.
+static CANCEL_EPOCH: AtomicU64 = AtomicU64::new(0);
+
 #[cfg(not(target_os = "linux"))]
 enum RegisteredCancel {
     #[cfg(windows)]
@@ -89,7 +94,7 @@ pub fn init_windows_escape(app: &AppHandle) {
     let callback = app
         .state::<crate::TranscriptionCoordinator>()
         .windows_escape_sender();
-    match windows_escape::WindowsEscape::start(&CANCEL_REQUESTED, callback) {
+    match windows_escape::WindowsEscape::start(&CANCEL_REQUESTED, &CANCEL_EPOCH, callback) {
         Ok(escape) => {
             app.manage(escape);
         }
@@ -103,6 +108,7 @@ pub fn register_cancel_shortcut(app: &AppHandle) {
     // switching implementations mid-recording cannot leave stale fallback state.
     crate::secure_input::register_cancel_fallback(app);
 
+    CANCEL_EPOCH.fetch_add(1, Ordering::SeqCst);
     CANCEL_REQUESTED.store(true, Ordering::SeqCst);
     schedule_cancel_reconcile(app);
 }
