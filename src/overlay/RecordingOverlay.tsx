@@ -142,10 +142,11 @@ const RecordingOverlay: React.FC = () => {
         } catch {
           // Keep the previous/default placement if settings can't be read.
         }
+        // A newer show or a hide came while the settings were read: it owns
+        // the overlay and its button now.
+        if (shown !== overlayEventRef.current) return;
         setState(overlayState);
-        // A newer show or a hide while the settings were read owns the
-        // button now.
-        if (shown === overlayEventRef.current) sentenceRef.current = sentence;
+        sentenceRef.current = sentence;
         if (overlayState === "streaming") {
           setPhase("listening");
           setWorkKind("transcribing");
