@@ -11,6 +11,7 @@
 use crate::transcription_coordinator::TranscriptionCoordinator;
 use log::warn;
 use shengxie_core::dictation_queue::DictationTurns;
+pub use shengxie_core::dictation_queue::Withdrawal;
 use std::sync::{Mutex, PoisonError};
 use tauri::{AppHandle, Manager};
 
@@ -27,13 +28,21 @@ fn withdrawn() -> std::sync::MutexGuard<'static, Vec<u64>> {
     WITHDRAWN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Cancels one stopped sentence and nothing else: it gives up its place in
-/// line, so a wait for its turn returns false, and its pipeline sees
-/// [`is_withdrawn`] at every later cancellation check. Its pipeline still
-/// ends normally and reports the finish to the coordinator.
-pub fn withdraw(ticket: u64) {
+/// Cancels one stopped sentence and nothing else, but only while it is still
+/// waiting behind an earlier one: it gives up its place in line, so its wait
+/// returns false, and its pipeline sees [`is_withdrawn`] at every later
+/// cancellation check. Its pipeline still ends normally and reports the
+/// finish to the coordinator. A sentence whose turn has already come, or
+/// that has ended, is left alone; the result says which.
+pub fn withdraw(ticket: u64) -> Withdrawal {
+    // Marked first: once out of line its pipeline may end (and unmark it)
+    // right away.
     withdrawn().push(ticket);
-    TURNS.finish(ticket);
+    let result = TURNS.withdraw_waiting(ticket);
+    if result != Withdrawal::Withdrawn {
+        withdrawn().retain(|&t| t != ticket);
+    }
+    result
 }
 
 /// Whether `ticket` was withdrawn by [`withdraw`].

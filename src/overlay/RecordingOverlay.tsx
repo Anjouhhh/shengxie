@@ -83,9 +83,11 @@ const RecordingOverlay: React.FC = () => {
   const [noticeWidth, setNoticeWidth] = useState<number>();
   const noticeProbeRef = useRef<HTMLSpanElement>(null);
   const fadeTimerRef = useRef<ReturnType<typeof setTimeout>>();
-  // The sentence this overlay shows, as named by the backend. The cancel
-  // button cancels only that sentence; without one it does nothing, so a
-  // click that lands as the overlay changes hands cannot reach another.
+  // The sentence this overlay shows. The backend names it right before each
+  // show-overlay; it is adopted only together with the state it came with, so
+  // the cancel button always names what is on screen. Without one the button
+  // does nothing, and the backend ignores a sentence that has moved on.
+  const incomingSentenceRef = useRef<number | null>(null);
   const sentenceRef = useRef<number | null>(null);
 
   const smoothedLevelsRef = useRef<number[]>(Array(16).fill(0));
@@ -105,6 +107,7 @@ const RecordingOverlay: React.FC = () => {
 
       const unlistenShow = await listen("show-overlay", async (event) => {
         const overlayState = event.payload as OverlayState;
+        const sentence = incomingSentenceRef.current;
         clearTimeout(fadeTimerRef.current);
         if (!isNoticeState(overlayState)) setNotice(null);
         // Reset synchronously before settings I/O. A fast microphone can emit
@@ -131,6 +134,7 @@ const RecordingOverlay: React.FC = () => {
           // Keep the previous/default placement if settings can't be read.
         }
         setState(overlayState);
+        sentenceRef.current = sentence;
         if (overlayState === "streaming") {
           setPhase("listening");
           setWorkKind("transcribing");
@@ -144,7 +148,7 @@ const RecordingOverlay: React.FC = () => {
       const unlistenSentence = await listen<number | null>(
         "overlay-sentence",
         (event) => {
-          sentenceRef.current = event.payload;
+          incomingSentenceRef.current = event.payload;
         },
       );
 

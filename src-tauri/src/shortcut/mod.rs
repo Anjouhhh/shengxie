@@ -20,7 +20,7 @@ mod windows_escape;
 use log::{debug, error, info, warn};
 use serde::Serialize;
 use specta::Type;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tauri::{AppHandle, Emitter, Manager};
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -68,11 +68,20 @@ pub fn init_shortcuts(app: &AppHandle) {
 /// Written synchronously by the coordinator lifecycle, so it always holds the latest request.
 static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-/// True while a registered handy-keys binding is modifier-only (`alt_right`,
+/// Odd while a registered handy-keys binding is modifier-only (`alt_right`,
 /// `ctrl+super`): handy-keys swallows those modifiers before the Windows
 /// Escape hook sees them, so the hook cannot tell Escape from a combination
-/// and never claims it. Kept up to date by the handy-keys manager thread.
-pub(crate) static MODIFIER_ONLY_BINDING: AtomicBool = AtomicBool::new(false);
+/// and never claims it. Bumped on every change, so the hook notices a veto
+/// that came and went between two keystrokes. Kept up to date by the
+/// handy-keys manager thread.
+pub(crate) static MODIFIER_ONLY_BINDING: AtomicU64 = AtomicU64::new(0);
+
+/// Sets the modifier-only veto, bumping [`MODIFIER_ONLY_BINDING`] on a change.
+pub(crate) fn set_modifier_only_binding(vetoed: bool) {
+    let _ = MODIFIER_ONLY_BINDING.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+        ((value % 2 == 1) != vetoed).then_some(value + 1)
+    });
+}
 
 #[cfg(not(target_os = "linux"))]
 enum RegisteredCancel {

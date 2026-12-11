@@ -178,7 +178,7 @@ impl HandyKeysState {
             }
         }
 
-        super::MODIFIER_ONLY_BINDING.store(false, Ordering::SeqCst);
+        super::set_modifier_only_binding(false);
         info!("handy-keys manager thread stopped");
     }
 
@@ -188,7 +188,7 @@ impl HandyKeysState {
         let any = hotkey_to_binding
             .values()
             .any(|(_, hotkey_string)| is_modifier_only(hotkey_string));
-        super::MODIFIER_ONLY_BINDING.store(any, Ordering::SeqCst);
+        super::set_modifier_only_binding(any);
     }
 
     /// Register a hotkey

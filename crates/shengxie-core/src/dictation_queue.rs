@@ -39,6 +39,17 @@ pub fn press_while_busy(in_flight: usize) -> PressWhileBusy {
 /// turn before transcribing, and is finished once its text is inserted or it
 /// ended without text. Finishing a sentence that has not had its turn yet
 /// (cancelled, failed early) just removes it.
+/// What [`DictationTurns::withdraw_waiting`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Withdrawal {
+    /// It was waiting and is out of line now.
+    Withdrawn,
+    /// Its turn has come: every earlier sentence has finished.
+    HasTurn,
+    /// Not queued: never enqueued, or already finished.
+    Gone,
+}
+
 pub struct DictationTurns {
     queue: Mutex<VecDeque<u64>>,
     changed: Condvar,
@@ -104,6 +115,23 @@ impl DictationTurns {
         }
     }
 
+    /// Takes `id` out of line only while it is still waiting behind an
+    /// earlier sentence, and wakes the waiters (its own wait then returns
+    /// false). A sentence whose turn has come is left alone, so two sentences
+    /// never run at once.
+    pub fn withdraw_waiting(&self, id: u64) -> Withdrawal {
+        let mut queue = self.lock();
+        match queue.iter().position(|queued| *queued == id) {
+            None => Withdrawal::Gone,
+            Some(0) => Withdrawal::HasTurn,
+            Some(index) => {
+                queue.remove(index);
+                self.changed.notify_all();
+                Withdrawal::Withdrawn
+            }
+        }
+    }
+
     /// Removes `id` wherever it is and wakes the waiters. Returns whether it
     /// was queued.
     pub fn finish(&self, id: u64) -> bool {
@@ -164,6 +192,25 @@ mod tests {
         assert!(turns.finish(5));
         assert!(!turns.finish(5));
         assert!(!turns.wait_turn(5));
+    }
+
+    #[test]
+    fn only_a_waiting_sentence_can_be_withdrawn() {
+        let turns = Arc::new(DictationTurns::new());
+        turns.enqueue(1);
+        turns.enqueue(2);
+        let waiter = {
+            let turns = Arc::clone(&turns);
+            thread::spawn(move || turns.wait_turn(2))
+        };
+        assert_eq!(turns.withdraw_waiting(1), Withdrawal::HasTurn);
+        assert_eq!(turns.withdraw_waiting(2), Withdrawal::Withdrawn);
+        assert!(!waiter.join().unwrap(), "its wait ends without a turn");
+        assert_eq!(turns.withdraw_waiting(2), Withdrawal::Gone);
+        assert!(turns.is_turn(1), "the earlier sentence keeps its turn");
+        turns.finish(1);
+        turns.enqueue(3);
+        assert_eq!(turns.withdraw_waiting(3), Withdrawal::HasTurn);
     }
 
     #[test]

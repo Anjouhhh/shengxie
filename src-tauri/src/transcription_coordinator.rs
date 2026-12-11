@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 use tauri_specta::Event;
 
 const DEBOUNCE: Duration = Duration::from_millis(30);
@@ -501,13 +501,18 @@ impl CoordinatorState {
             .iter()
             .any(|&t| t < sentence && self.is_live(t))
         {
-            self.pending_release = None;
-            self.withdrawn.push(sentence);
-            self.ui_owner = None;
-            self.disarm_if_no_cancellable_work();
+            // The executor withdraws it only if it is really still waiting;
+            // see `on_withdrawn`.
             return CancelScope::QueuedSentence(sentence);
         }
         self.on_cancel(CancelSource::Explicit)
+    }
+
+    /// The executor took the waiting `sentence` out of line.
+    fn on_withdrawn(&mut self, sentence: u64) {
+        self.withdrawn.push(sentence);
+        self.ui_owner = None;
+        self.disarm_if_no_cancellable_work();
     }
 
     /// After a discard or withdrawal: the surviving sentence whose overlay
@@ -660,10 +665,9 @@ impl TranscriptionCoordinator {
         thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut state = CoordinatorState::new();
-                let mut shown_sentence = None;
 
                 loop {
-                    publish_overlay_sentence(&app, &mut shown_sentence, state.ui_owner);
+                    crate::overlay::set_overlay_sentence(state.ui_owner);
                     let cmd = if let Some(deadline) = state.grace_deadline() {
                         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                             Ok(cmd) => cmd,
@@ -730,7 +734,7 @@ impl TranscriptionCoordinator {
                     if !was_locked && state.is_recording_locked() {
                         emit_recording_phase(&app, RecordingPhase::Locked);
                     }
-                    publish_overlay_sentence(&app, &mut shown_sentence, state.ui_owner);
+                    crate::overlay::set_overlay_sentence(state.ui_owner);
                 }
                 debug!("Transcription coordinator exited");
             }));
@@ -957,38 +961,35 @@ fn cancel_sentence(app: &AppHandle, state: &mut CoordinatorState, sentence: u64)
     apply_cancel(app, state, scope, was_busy);
 }
 
-/// Tells the overlay which sentence its cancel button is for (`null`: none).
-fn publish_overlay_sentence(app: &AppHandle, shown: &mut Option<u64>, owner: Option<u64>) {
-    if *shown == owner {
-        return;
-    }
-    *shown = owner;
-    if let Err(e) = app.emit_to(OVERLAY_LABEL, OVERLAY_SENTENCE_EVENT, owner) {
-        warn!("Failed to publish the overlay's sentence: {e}");
-    }
-}
-
-const OVERLAY_LABEL: &str = "recording_overlay";
-/// Payload: the sentence ID the overlay's cancel button names, or `null`.
-const OVERLAY_SENTENCE_EVENT: &str = "overlay-sentence";
-
 fn apply_cancel(app: &AppHandle, state: &mut CoordinatorState, scope: CancelScope, was_busy: bool) {
     let still_processing = state.stage == Stage::Processing;
-    let survivor = state.survivor();
-    // A full cancel disables Esc even if cancelled work has yet to drain.
-    // After a scoped discard it stays armed only for any surviving sentence.
-    if !state.cancel_key_armed {
-        unregister_cancel_after_dictation(app);
-    }
-    // Do not let UI cleanup panics kill the coordinator.
     let mut restored = None;
+    let mut handed_back = scope == CancelScope::QueuedRecording;
+    // Do not let UI cleanup panics kill the coordinator.
     if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match scope {
         CancelScope::QueuedSentence(ticket) => {
-            crate::dictation_turns::withdraw(ticket);
-            restored = survivor.filter(|&t| crate::actions::restore_sentence_ui(app, t));
+            use crate::dictation_turns::Withdrawal;
+            match crate::dictation_turns::withdraw(ticket) {
+                Withdrawal::Withdrawn => {
+                    state.on_withdrawn(ticket);
+                    handed_back = true;
+                    restored = state
+                        .survivor()
+                        .filter(|&t| crate::actions::restore_sentence_ui(app, t));
+                }
+                // Every earlier sentence has already given up its turn (its
+                // report is still on the way): this one is all that is left.
+                Withdrawal::HasTurn => {
+                    state.on_cancel(CancelSource::Explicit);
+                    crate::utils::cancel_all_dictation_work(app);
+                }
+                // It has already ended by itself: nothing to cancel.
+                Withdrawal::Gone => {}
+            }
         }
         CancelScope::QueuedRecording => {
-            restored = crate::utils::discard_queued_recording(app, still_processing, survivor);
+            restored =
+                crate::utils::discard_queued_recording(app, still_processing, state.survivor());
         }
         scope => scope.apply(|| {}, || crate::utils::cancel_all_dictation_work(app)),
     })) {
@@ -997,10 +998,12 @@ fn apply_cancel(app: &AppHandle, state: &mut CoordinatorState, scope: CancelScop
             panic_message(&*payload)
         );
     }
-    if matches!(
-        scope,
-        CancelScope::QueuedRecording | CancelScope::QueuedSentence(_)
-    ) {
+    // A full cancel disables Esc even if cancelled work has yet to drain.
+    // After a scoped discard it stays armed only for any surviving sentence.
+    if !state.cancel_key_armed {
+        unregister_cancel_after_dictation(app);
+    }
+    if handed_back {
         state.hand_back_ui(restored);
     }
     if was_busy {
@@ -1014,11 +1017,14 @@ fn run_effect(app: &AppHandle, state: &mut CoordinatorState, effect: Effect) {
             binding_id,
             hotkey_string,
         } => {
+            // The overlay this start shows is the new take's.
+            crate::overlay::set_overlay_sentence(state.recording_ticket);
             let started = start(app, &binding_id, &hotkey_string, state.queued_recording);
             state.on_start_result(&binding_id, started);
             if !started {
                 // A start can fail before or after taking the overlay over.
                 state.hand_back_ui(crate::actions::sentence_owning_ui());
+                crate::overlay::set_overlay_sentence(state.ui_owner);
             }
             if started {
                 emit_recording_phase(app, RecordingPhase::Started);
@@ -2699,6 +2705,8 @@ mod tests {
             let b = ticket_of(&ptt_sentence(&mut state, now + ms(600), ms(500)));
             assert_eq!(state.ui_owner, Some(b));
             assert_eq!(state.on_cancel_sentence(b), CancelScope::QueuedSentence(b));
+            // B was still waiting, so the executor took it out of line.
+            state.on_withdrawn(b);
             assert_eq!(
                 state.in_flight,
                 [a, b],
@@ -2728,6 +2736,7 @@ mod tests {
             let a = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
             let b = ticket_of(&ptt_sentence(&mut state, now + ms(600), ms(500)));
             assert_eq!(state.on_cancel_sentence(b), CancelScope::QueuedSentence(b));
+            state.on_withdrawn(b);
             assert_eq!(state.survivor(), Some(a));
             state.on_processing_finished(a);
             assert_eq!(state.survivor(), None);
@@ -2736,6 +2745,26 @@ mod tests {
                 "only the withdrawn B is left: nothing to cancel"
             );
             state.on_processing_finished(b);
+            assert_eq!(state.stage, Stage::Idle);
+        }
+
+        /// B's turn already came (A gave it up; A's report is still on the
+        /// way): B is not withdrawn mid-run, the executor cancels what is left
+        /// instead, and nothing earlier is live any more.
+        #[test]
+        fn b_whose_turn_came_is_cancelled_in_full_not_withdrawn() {
+            let mut state = CoordinatorState::new();
+            let now = Instant::now();
+            let a = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+            let b = ticket_of(&ptt_sentence(&mut state, now + ms(600), ms(500)));
+            assert_eq!(state.on_cancel_sentence(b), CancelScope::QueuedSentence(b));
+            // Executor: Withdrawal::HasTurn.
+            assert_eq!(state.on_cancel(CancelSource::Explicit), CancelScope::All);
+            assert!(state.withdrawn.is_empty());
+            assert!(!state.is_live(b));
+            assert!(!state.cancel_key_armed);
+            assert!(!state.on_processing_finished(a));
+            assert!(!state.on_processing_finished(b));
             assert_eq!(state.stage, Stage::Idle);
         }
 

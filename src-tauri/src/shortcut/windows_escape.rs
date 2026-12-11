@@ -11,7 +11,7 @@
 
 use super::escape_state::EscapeState;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use windows::core::PCWSTR;
@@ -47,8 +47,9 @@ pub(super) const WATCHER_CLASS: &str = "ShengxieEscapeWatcher";
 struct Context {
     armed: Arc<AtomicBool>,
     requested: &'static AtomicBool,
-    veto: &'static AtomicBool,
-    vetoed: bool,
+    veto: &'static AtomicU64,
+    /// The last `veto` value seen.
+    veto_seen: u64,
     /// The session is locked, logged off, disconnected or suspended.
     away: bool,
     /// The foreground window belongs to a process UIPI hides input from.
@@ -177,13 +178,15 @@ unsafe extern "system" fn keyboard_hook(code: i32, message: WPARAM, value: LPARA
             let Some(context) = context.as_mut() else {
                 return false;
             };
-            let veto = context.veto.load(Ordering::SeqCst);
-            if context.vetoed && !veto {
-                // While vetoed, handy-keys may have swallowed modifier edges
-                // of a modifier-only binding: forget what was seen.
+            let veto_now = context.veto.load(Ordering::SeqCst);
+            if veto_now != context.veto_seen {
+                // A veto came or went since the last key: while it held,
+                // handy-keys may have swallowed modifier edges of a
+                // modifier-only binding, so forget what was seen.
                 context.state.forget();
+                context.veto_seen = veto_now;
             }
-            context.vetoed = veto;
+            let veto = veto_now % 2 == 1;
             let decision = context.state.observe(
                 key.vkCode,
                 key.flags.contains(LLKHF_UP),
@@ -292,12 +295,12 @@ pub(super) struct WindowsEscape {
 }
 
 impl WindowsEscape {
-    /// `veto` is true while a configured binding can hide its modifiers from
+    /// `veto` is odd while a configured binding can hide its modifiers from
     /// this hook (a modifier-only handy-keys binding); Escape is then never
     /// claimed and the overlay and tray remain the way to cancel.
     pub(super) fn start(
         requested: &'static AtomicBool,
-        veto: &'static AtomicBool,
+        veto: &'static AtomicU64,
         on_press: impl Fn() + Send + 'static,
     ) -> Result<Self, String> {
         let armed = Arc::new(AtomicBool::new(false));
@@ -311,7 +314,7 @@ impl WindowsEscape {
                         armed: worker_armed,
                         requested,
                         veto,
-                        vetoed: false,
+                        veto_seen: veto.load(Ordering::SeqCst),
                         away: false,
                         foreground_hidden: false,
                         state: EscapeState::default(),

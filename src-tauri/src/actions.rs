@@ -188,6 +188,7 @@ pub fn restore_sentence_ui(app: &AppHandle, ticket: u64) -> bool {
     };
     sentence.restored = true;
     UI_SESSION.store(sentence.session, Ordering::SeqCst);
+    crate::overlay::set_overlay_sentence(Some(ticket));
     set_tray_state(app, TrayIconState::Transcribing);
     match sentence.phase {
         UiPhase::Transcribing => show_transcribing_overlay(app),
@@ -1320,7 +1321,7 @@ impl ShortcutAction for TranscribeAction {
                     tm.cancel_stream();
                 }
                 release_ui(&ah, session);
-                if !rm.was_cancelled_since(cancel_generation) {
+                if !cancelled() {
                     emit_transcription_complete(&ah, TranscriptionOutcome::Empty, 0, stop_time);
                 }
             }

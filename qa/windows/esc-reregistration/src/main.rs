@@ -15,7 +15,7 @@ mod windows_escape;
 #[cfg(windows)]
 fn main() {
     use std::sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     };
     use std::thread;
@@ -39,7 +39,7 @@ fn main() {
     use windows_escape::{WindowsEscape, WATCHER_CLASS};
 
     static REQUESTED: AtomicBool = AtomicBool::new(false);
-    static VETO: AtomicBool = AtomicBool::new(false);
+    static VETO: AtomicU64 = AtomicU64::new(0);
     // Downstream system hotkeys see what our hook passes through: bare Esc
     // and Shift+Esc (RegisterHotKey matches modifiers exactly).
     const BARE: i32 = 1;
@@ -245,13 +245,13 @@ fn main() {
     escape(false);
 
     // --- K2-b: a modifier-only binding is configured => never claimed ---
-    VETO.store(true, Ordering::SeqCst);
+    VETO.fetch_add(1, Ordering::SeqCst); // odd: vetoed
     escape(true);
     check("veto: armed bare Escape passes through", false, Some(BARE));
     escape(false);
-    VETO.store(false, Ordering::SeqCst);
-    // handy-keys may have swallowed modifiers that are still held: after the
-    // veto lifts nothing is known until the keys are seen again.
+    VETO.fetch_add(1, Ordering::SeqCst); // even: lifted
+                                         // handy-keys may have swallowed modifiers that are still held: after the
+                                         // veto lifts nothing is known until the keys are seen again.
     escape(true);
     check(
         "veto lifted: keys unknown, Escape passes through",
@@ -266,6 +266,20 @@ fn main() {
         true,
         None,
     );
+    escape(false);
+    // A veto that comes and goes with no key seen in between (handy-keys
+    // swallowed every edge meanwhile) still forgets.
+    VETO.fetch_add(2, Ordering::SeqCst);
+    escape(true);
+    check(
+        "veto pulse between keys: keys unknown, passes through",
+        false,
+        Some(BARE),
+    );
+    escape(false);
+    see_all_up();
+    escape(true);
+    check("after the pulse, keys seen again: cancels", true, None);
     escape(false);
 
     // --- Boundaries through the production watcher window ---
