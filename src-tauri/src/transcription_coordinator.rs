@@ -2973,6 +2973,36 @@ mod tests {
                 }
             }
 
+            /// After a full cancel, or a discarded take with nobody to hand
+            /// the overlay back to, no sentence owns it (`release_ui_owner`):
+            /// a state any of them still had queued is dropped.
+            #[test]
+            fn states_queued_before_the_overlay_was_released_stay_dropped() {
+                let mut state = CoordinatorState::new();
+                let now = Instant::now();
+                let mut screen = Screen::default();
+                let a = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+                screen.ui_session = 1;
+                screen.apply(owner(1, a), "transcribing");
+                let a_processing = owner(1, a);
+                assert_eq!(state.on_cancel(CancelSource::Explicit), CancelScope::All);
+                // cancel_all_dictation_work: release, then hide.
+                screen.ui_session = 0;
+                screen.shown = None;
+                screen.apply(a_processing, "processing");
+                assert_eq!((screen.phase(), screen.click()), ("hidden", None));
+                // The next recording owns it as usual.
+                screen.ui_session = 2;
+                screen.apply(owner(2, a + 1), "recording");
+                assert_eq!(screen.phase(), "recording");
+                // A notice names no sentence: its × does nothing.
+                screen.shown = Some(OverlayShow {
+                    state: "notice".into(),
+                    sentence: None,
+                });
+                assert_eq!(screen.click(), None);
+            }
+
             /// A handed back after B is dropped: its own record names it, so
             /// its overlay follows its later phases and ends; a stale state of
             /// the dropped B can't come back, and a click cancels A alone.

@@ -613,6 +613,8 @@ fn show_overlay_state(app_handle: &AppHandle, state: &str, owner: OverlayOwner) 
         if !owner_admitted(Some(owner)) {
             return;
         }
+        // Again here, in order with hides applied on this thread.
+        OVERLAY_SESSION_SHOWING.store(true, Ordering::SeqCst);
         OVERLAY_SESSION_LIVE.store(is_live_state(&state), Ordering::SeqCst);
         show_overlay_state_on_main(&handle, owner.show(&state));
     });
@@ -781,19 +783,27 @@ pub fn show_overlay_notice(app_handle: &AppHandle, notice: &Notice, owner: Optio
         OVERLAY_NOTICE_GENERATION.store(generation, Ordering::SeqCst);
         std::thread::spawn(move || {
             std::thread::sleep(NOTICE_HOLD);
-            if OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst) == generation {
-                hide_recording_overlay(&handle);
-            }
+            // Checked where shows are applied, so a show can't slip in
+            // between the check and the hide.
+            let main = handle.clone();
+            let _ = handle.run_on_main_thread(move || {
+                if OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst) == generation {
+                    hide_recording_overlay_on_main(&main);
+                }
+            });
         });
     });
 }
 
 /// Hides the notice early, unless a new session has replaced it.
 pub fn dismiss_overlay_notice(app_handle: &AppHandle) {
-    let shown = OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst);
-    if OVERLAY_NOTICE_GENERATION.load(Ordering::SeqCst) == shown {
-        hide_recording_overlay(app_handle);
-    }
+    let handle = app_handle.clone();
+    let _ = app_handle.run_on_main_thread(move || {
+        let shown = OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst);
+        if OVERLAY_NOTICE_GENERATION.load(Ordering::SeqCst) == shown {
+            hide_recording_overlay_on_main(&handle);
+        }
+    });
 }
 
 pub fn is_session_showing() -> bool {
@@ -873,13 +883,22 @@ pub fn hide_overlay_for(app_handle: &AppHandle, owner: OverlayOwner) {
     let handle = app_handle.clone();
     let _ = app_handle.run_on_main_thread(move || {
         if owner_admitted(Some(owner)) {
-            hide_recording_overlay(&handle);
+            hide_recording_overlay_on_main(&handle);
         }
     });
 }
 
-/// Hides the recording overlay window with fade-out animation
+/// Hides the recording overlay window with fade-out animation. Applied on the
+/// main thread, in order with every show, so a show already being applied
+/// there can't land after it and keep a hidden overlay on screen.
 pub fn hide_recording_overlay(app_handle: &AppHandle) {
+    OVERLAY_SESSION_SHOWING.store(false, Ordering::SeqCst);
+    OVERLAY_SESSION_LIVE.store(false, Ordering::SeqCst);
+    let handle = app_handle.clone();
+    let _ = app_handle.run_on_main_thread(move || hide_recording_overlay_on_main(&handle));
+}
+
+fn hide_recording_overlay_on_main(app_handle: &AppHandle) {
     OVERLAY_SESSION_SHOWING.store(false, Ordering::SeqCst);
     OVERLAY_SESSION_LIVE.store(false, Ordering::SeqCst);
     // Always hide the overlay regardless of settings - if setting was changed while recording,

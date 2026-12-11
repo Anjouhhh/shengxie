@@ -271,7 +271,10 @@ pub fn cancel_all_dictation_work(app: &AppHandle) {
     tm.cancel_stream();
     tm.cancel_transcription();
 
-    // Update tray icon and hide overlay
+    // Update tray icon and hide overlay. Every sentence is cancelled: the
+    // overlay belongs to none of them now, so a state one of them still had
+    // queued can't bring it back.
+    crate::actions::release_ui_owner();
     set_tray_state(app, crate::tray::TrayIconState::Idle);
     hide_recording_overlay(app);
 

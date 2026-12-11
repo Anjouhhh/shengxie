@@ -220,14 +220,19 @@ fn show_processing_phase(
     use_streaming_overlay: bool,
 ) {
     let mut sentences = ui_sentences();
-    let Some(sentence) = sentences.iter_mut().find(|s| s.session == owner.session) else {
-        return;
+    // A sentence without a turn has no record (it can't be handed back) but
+    // still shows its phase while it owns the overlay.
+    let restored = match sentences.iter_mut().find(|s| s.session == owner.session) {
+        Some(sentence) => {
+            sentence.phase = UiPhase::Processing;
+            sentence.restored
+        }
+        None => false,
     };
-    sentence.phase = UiPhase::Processing;
     if !owns_ui(owner.session) {
         return;
     }
-    match processing_display(use_streaming_overlay, sentence.restored) {
+    match processing_display(use_streaming_overlay, restored) {
         ProcessingDisplay::LivePanel => tm.emit_stream_working(StreamWorkKind::Polishing),
         ProcessingDisplay::Compact => show_processing_overlay(app, owner),
     }
@@ -280,6 +285,7 @@ pub fn sentence_ended(app: &AppHandle, ticket: u64) {
         return;
     };
     let sentence = sentences.remove(index);
+    drop(sentences);
     if sentence.restored && owns_ui(sentence.session) {
         utils::hide_overlay_for(
             app,
@@ -975,10 +981,11 @@ impl ShortcutAction for TranscribeAction {
             }
             set_tray_state(app, TrayIconState::Idle);
             if let Some(err) = recording_error {
-                notices::raise(
+                notices::raise_for(
                     app,
                     Notice::new(recording_notice_code(&err), NoticeSource::Dictation)
                         .with_detail(format!("{err:#}")),
+                    owner,
                 );
             }
         }
