@@ -13,11 +13,10 @@
 pub(super) const VK_ESCAPE: u32 = 0x1b;
 
 /// Modifier keys that make Escape a combination rather than bare Escape:
-/// the generic Shift/Ctrl/Alt codes (injected input may use them), left/right
-/// Windows, and left/right Shift/Ctrl/Alt.
-pub(super) const MODIFIER_KEYS: [u32; 11] = [
-    0x10, 0x11, 0x12, 0x5b, 0x5c, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5,
-];
+/// left/right Windows and left/right Shift/Ctrl/Alt. A snapshot reads exactly
+/// these; generic VK_SHIFT/VK_CONTROL/VK_MENU are never read, because their
+/// async state follows either side and no edge would ever clear them.
+pub(super) const MODIFIER_KEYS: [u32; 8] = [0x5b, 0x5c, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5];
 
 /// Number of keys a boundary snapshot reports: the modifiers, then Escape.
 pub(super) const SNAPSHOT_KEYS: usize = MODIFIER_KEYS.len() + 1;
@@ -84,9 +83,14 @@ impl Default for EscapeState {
 const ESCAPE_SLOT: usize = SNAPSHOT_KEYS - 1;
 
 fn slot_of(vk: u32) -> Option<usize> {
-    if vk == VK_ESCAPE {
-        return Some(ESCAPE_SLOT);
-    }
+    let vk = match vk {
+        VK_ESCAPE => return Some(ESCAPE_SLOT),
+        // Injected input may use the generic codes; count them as the left key.
+        0x10 => 0xa0,
+        0x11 => 0xa2,
+        0x12 => 0xa4,
+        vk => vk,
+    };
     MODIFIER_KEYS.iter().position(|&key| key == vk)
 }
 
@@ -444,6 +448,26 @@ mod tests {
         }
         state.interrupt();
         state.resync(all_up());
+        assert_eq!(esc(&mut state, true, true), CLAIM);
+    }
+
+    /// Windows CI 7fe1337: a generic VK_SHIFT slot filled from the snapshot
+    /// could never be cleared by the side-specific edges the hook receives.
+    #[test]
+    fn snapshot_does_not_create_slots_no_edge_can_clear() {
+        assert!(!snapshot_keys().contains(&0x10));
+        let mut state = synced();
+        state.interrupt();
+        state.resync(with_down(&[LSHIFT]));
+        key(&mut state, LSHIFT, false, true);
+        assert_eq!(esc(&mut state, true, true), CLAIM);
+        // A generic injected Shift is the left Shift.
+        esc(&mut state, false, true);
+        key(&mut state, 0x10, true, true);
+        assert_eq!(state.key(LSHIFT), KeyState::Down);
+        assert_eq!(esc(&mut state, true, true), PASS);
+        esc(&mut state, false, true);
+        key(&mut state, 0x10, false, true);
         assert_eq!(esc(&mut state, true, true), CLAIM);
     }
 
