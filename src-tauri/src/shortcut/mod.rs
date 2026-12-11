@@ -9,6 +9,10 @@
 //! The active implementation is determined by the `keyboard_implementation`
 //! setting and can be changed at runtime.
 
+#[cfg(windows)]
+mod escape_snapshot;
+#[cfg(any(windows, test))]
+mod escape_state;
 mod handler;
 pub mod handy_keys;
 pub mod tauri_impl;
@@ -18,7 +22,7 @@ mod windows_escape;
 use log::{debug, error, info, warn};
 use serde::Serialize;
 use specta::Type;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Emitter, Manager};
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -66,10 +70,11 @@ pub fn init_shortcuts(app: &AppHandle) {
 /// Written synchronously by the coordinator lifecycle, so it always holds the latest request.
 static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-/// Bumped synchronously on every cancel request, before `CANCEL_REQUESTED`.
-/// Reconcile passes may coalesce a quick stop/start into no backend call, so
-/// the Windows Escape hook also reads this to forget modifiers on every start.
-static CANCEL_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// True while a registered handy-keys binding is modifier-only (`alt_right`,
+/// `ctrl+super`): handy-keys swallows those modifiers before the Windows
+/// Escape hook sees them, so the hook cannot tell Escape from a combination
+/// and never claims it. Kept up to date by the handy-keys manager thread.
+pub(crate) static MODIFIER_ONLY_BINDING: AtomicBool = AtomicBool::new(false);
 
 #[cfg(not(target_os = "linux"))]
 enum RegisteredCancel {
@@ -94,7 +99,8 @@ pub fn init_windows_escape(app: &AppHandle) {
     let callback = app
         .state::<crate::TranscriptionCoordinator>()
         .windows_escape_sender();
-    match windows_escape::WindowsEscape::start(&CANCEL_REQUESTED, &CANCEL_EPOCH, callback) {
+    match windows_escape::WindowsEscape::start(&CANCEL_REQUESTED, &MODIFIER_ONLY_BINDING, callback)
+    {
         Ok(escape) => {
             app.manage(escape);
         }
@@ -108,7 +114,6 @@ pub fn register_cancel_shortcut(app: &AppHandle) {
     // switching implementations mid-recording cannot leave stale fallback state.
     crate::secure_input::register_cancel_fallback(app);
 
-    CANCEL_EPOCH.fetch_add(1, Ordering::SeqCst);
     CANCEL_REQUESTED.store(true, Ordering::SeqCst);
     schedule_cancel_reconcile(app);
 }

@@ -3,6 +3,14 @@ fn main() {
     panic!("This regression probe requires a Windows desktop");
 }
 
+// The production sources, unchanged: pure state, the snapshot adapter and the
+// hook thread (which reaches the other two as `super::`).
+#[cfg(windows)]
+#[path = "../../../../src-tauri/src/shortcut/escape_snapshot.rs"]
+mod escape_snapshot;
+#[cfg(windows)]
+#[path = "../../../../src-tauri/src/shortcut/escape_state.rs"]
+mod escape_state;
 #[cfg(windows)]
 #[path = "../../../../src-tauri/src/shortcut/windows_escape.rs"]
 mod windows_escape;
@@ -10,21 +18,34 @@ mod windows_escape;
 #[cfg(windows)]
 fn main() {
     use std::sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc,
     };
     use std::thread;
     use std::time::{Duration, Instant};
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        keybd_event, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, KEYBD_EVENT_FLAGS,
-        KEYEVENTF_KEYUP, VK_ESCAPE, VK_LCONTROL, VK_LSHIFT,
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::System::StationsAndDesktops::{
+        CloseDesktop, CreateDesktopW, OpenInputDesktop, SwitchDesktop, DESKTOP_CONTROL_FLAGS,
+        DESKTOP_SWITCHDESKTOP,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_REMOVE, WM_HOTKEY};
-    use windows_escape::WindowsEscape;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        keybd_event, GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
+        KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, MOD_SHIFT, VK_ESCAPE, VK_LCONTROL, VK_LSHIFT,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, PeekMessageW, SendMessageW, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND,
+        PM_REMOVE, WM_HOTKEY, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK,
+        WTS_SESSION_UNLOCK,
+    };
+    use windows_escape::{WindowsEscape, WATCHER_CLASS};
 
     static REQUESTED: AtomicBool = AtomicBool::new(false);
-    static EPOCH: AtomicU64 = AtomicU64::new(0);
-    const DOWNSTREAM: i32 = 1;
+    static VETO: AtomicBool = AtomicBool::new(false);
+    // Downstream system hotkeys see what our hook passes through: bare Esc
+    // and Shift+Esc (RegisterHotKey matches modifiers exactly).
+    const BARE: i32 = 1;
+    const SHIFTED: i32 = 2;
     const WAIT: Duration = Duration::from_millis(150);
 
     fn press(vk: u16, down: bool) {
@@ -38,21 +59,28 @@ fn main() {
     fn escape(down: bool) {
         press(VK_ESCAPE.0, down);
     }
-    fn observe_downstream(expect: bool, label: &str) {
-        let deadline = Instant::now() + if expect { Duration::from_secs(2) } else { WAIT };
+    fn shift(down: bool) {
+        press(VK_LSHIFT.0, down);
+    }
+    fn observe_downstream(expect: Option<i32>, label: &str) {
+        let deadline = Instant::now()
+            + if expect.is_some() {
+                Duration::from_secs(2)
+            } else {
+                WAIT
+            };
         let mut message = MSG::default();
-        let mut found = false;
+        let mut found = None;
         while Instant::now() < deadline {
             if unsafe { PeekMessageW(&mut message, None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE) }
                 .as_bool()
             {
-                assert_eq!(message.wParam.0, DOWNSTREAM as usize);
-                found = true;
+                found = Some(message.wParam.0 as i32);
                 break;
             }
             thread::sleep(Duration::from_millis(2));
         }
-        println!("{label}: downstream={found}");
+        println!("{label}: downstream={found:?}");
         assert_eq!(found, expect, "{label}");
     }
 
@@ -61,25 +89,49 @@ fn main() {
         fn drop(&mut self) {
             REQUESTED.store(false, Ordering::SeqCst);
             unsafe {
-                let _ = UnregisterHotKey(None, DOWNSTREAM);
+                let _ = UnregisterHotKey(None, BARE);
+                let _ = UnregisterHotKey(None, SHIFTED);
             }
             press(VK_LCONTROL.0, false);
-            press(VK_LSHIFT.0, false);
+            shift(false);
             escape(false);
         }
     }
 
-    // A downstream system hotkey sees any bare Esc passed through by our hook.
-    // Using no modifiers and no repeat suppression is an intentional control.
-    unsafe { RegisterHotKey(None, DOWNSTREAM, HOT_KEY_MODIFIERS(0), VK_ESCAPE.0.into()) }
+    unsafe { RegisterHotKey(None, BARE, HOT_KEY_MODIFIERS(0), VK_ESCAPE.0.into()) }
         .expect("register downstream Escape detector");
+    unsafe { RegisterHotKey(None, SHIFTED, MOD_SHIFT, VK_ESCAPE.0.into()) }
+        .expect("register downstream Shift+Escape detector");
+    println!(
+        "probe thread source before hook: {:?}",
+        escape_snapshot::source()
+    );
     let (tx, rx) = mpsc::channel();
-    let hook = WindowsEscape::start(&REQUESTED, &EPOCH, move || {
+    let hook = WindowsEscape::start(&REQUESTED, &VETO, move || {
         let _ = tx.send(());
     })
     .expect("install production Escape hook");
     let _cleanup = Cleanup;
-    let check = |label: &str, received: bool, downstream: bool| {
+    let watcher = unsafe {
+        let class: Vec<u16> = WATCHER_CLASS.encode_utf16().chain([0]).collect();
+        FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null())
+    }
+    .expect("find the production watcher window");
+    // Delivered exactly like a real notification: a message the hook
+    // thread's own window procedure handles.
+    let notify = |message: u32, code: u32| unsafe {
+        SendMessageW(
+            watcher,
+            message,
+            Some(WPARAM(code as usize)),
+            Some(LPARAM(0)),
+        );
+    };
+    let arm = |armed: bool| {
+        REQUESTED.store(armed, Ordering::SeqCst);
+        hook.set_armed(armed);
+    };
+    let check = |label: &str, received: bool, downstream: Option<i32>| {
         let observed = if received {
             rx.recv_timeout(Duration::from_secs(2)).is_ok()
         } else {
@@ -89,134 +141,238 @@ fn main() {
         assert_eq!(observed, received, "{label}");
         observe_downstream(downstream, label);
     };
-    escape(false);
-    escape(true);
-    check("idle Escape goes downstream", false, true);
-    escape(false);
-    hook.set_armed(true);
-    REQUESTED.store(true, Ordering::SeqCst);
-    escape(true);
-    check("one edge discards B", true, false);
-    escape(true);
-    check("repeated down cannot cancel A", false, false);
 
-    REQUESTED.store(false, Ordering::SeqCst);
-    hook.set_armed(false); // A drains and app unregisters cancellation.
-    escape(true);
-    check("held across unregister: idle goes downstream", false, true);
-    hook.set_armed(true); // C starts; app registers cancellation again.
-    REQUESTED.store(true, Ordering::SeqCst);
-    escape(true);
-    check("held across re-register: C survives", false, false);
+    // --- Lifecycle (unchanged contract) ---
     escape(false);
     escape(true);
-    check("first fresh press can cancel C", true, false);
-
-    REQUESTED.store(false, Ordering::SeqCst);
-    hook.set_armed(false);
-    escape(false); // Release in the unregistered gap.
-                   // Fence the release with another idle down/up; both are observed on the same hook.
+    check("idle Escape goes downstream", false, Some(BARE));
+    escape(false);
+    arm(true);
     escape(true);
-    check("fresh press during the gap is not a cancel", false, true);
-    hook.set_armed(true);
-    REQUESTED.store(true, Ordering::SeqCst);
+    check("one edge discards B", true, None);
+    escape(true);
+    check("repeated down cannot cancel A", false, None);
+
+    arm(false); // A drains and app disarms cancellation.
+    escape(true);
+    check(
+        "held across disarm: idle goes downstream",
+        false,
+        Some(BARE),
+    );
+    arm(true); // C starts.
+    escape(true);
+    check("held across re-arm: C survives", false, None);
+    escape(false);
+    escape(true);
+    check("first fresh press can cancel C", true, None);
+
+    arm(false);
+    escape(false); // Release in the disarmed gap.
+    escape(true);
+    check(
+        "fresh press during the gap is not a cancel",
+        false,
+        Some(BARE),
+    );
+    arm(true);
     escape(true);
     check(
         "a press begun in the gap cannot become a cancel by repeating",
         false,
-        true,
+        Some(BARE),
     );
     escape(false);
     escape(true);
-    check("first new press after gap hold cancels", true, false);
-
-    REQUESTED.store(false, Ordering::SeqCst);
-    hook.set_armed(false);
+    check("first new press after gap hold cancels", true, None);
     escape(false);
-    // The next fresh press must work even when the release was entirely idle.
-    // Wait for OS input delivery as no message is expected for the idle release.
     thread::sleep(WAIT);
-    hook.set_armed(true);
-    REQUESTED.store(true, Ordering::SeqCst);
-    press(VK_LCONTROL.0, true);
-    escape(true);
-    check("Ctrl+Escape is not bare Escape", false, false);
-    escape(false);
-    press(VK_LCONTROL.0, false);
+
+    // --- Combinations are passed through, never claimed ---
+    shift(true);
     escape(true);
     check(
-        "first bare Escape works without a prior active release",
-        true,
+        "Shift+Escape pressed while armed passes through",
         false,
+        Some(SHIFTED),
     );
     escape(false);
-    // Shift edges are tracked too. The downstream detector only matches bare
-    // Esc; it cannot prove that a modified Esc reached the foreground.
-    press(VK_LSHIFT.0, true);
+    shift(false);
     escape(true);
-    check("Shift+Escape is not bare Escape", false, false);
-    escape(false);
-    press(VK_LSHIFT.0, false);
-    escape(true);
-    check("bare Escape after Shift release cancels", true, false);
+    check("bare Escape after Shift release cancels", true, None);
     escape(false);
 
-    // Stand-in for a modifier release lost to the secure desktop or an
-    // elevated window: a modifier seen down before arming is forgotten, so it
-    // cannot block bare Esc in a later recording. (Trade-off: a modifier that
-    // is genuinely held across arming is also forgotten; Alt excepted, since
-    // Windows reports a held Alt through LLKHF_ALTDOWN.)
-    REQUESTED.store(false, Ordering::SeqCst);
-    hook.set_armed(false);
-    press(VK_LSHIFT.0, true);
+    // QA r2 ②: modifier push-to-talk held from before arming (normal start).
+    arm(false);
+    shift(true);
     thread::sleep(WAIT);
-    hook.set_armed(true);
-    REQUESTED.store(true, Ordering::SeqCst);
+    arm(true);
     escape(true);
     check(
-        "modifier state from before arming is forgotten",
-        true,
+        "modifier held across arm: Shift+Escape passes through",
         false,
+        Some(SHIFTED),
     );
     escape(false);
-    press(VK_LSHIFT.0, false);
-    thread::sleep(WAIT);
-
-    // A modifier release lost while armed, then disarm/rearm with no keystroke
-    // in between (recording stopped and restarted by mouse): still forgotten.
-    press(VK_LSHIFT.0, true);
-    thread::sleep(WAIT); // Shift down is observed while armed.
-
-    // Production order: stop request, its reconcile, start request, its reconcile.
-    REQUESTED.store(false, Ordering::SeqCst);
-    hook.set_armed(false);
-    EPOCH.fetch_add(1, Ordering::SeqCst);
-    REQUESTED.store(true, Ordering::SeqCst);
-    hook.set_armed(true);
+    // Queued start: disarm/re-arm (or a coalesced restart) with Shift held.
+    arm(false);
+    arm(true);
     escape(true);
     check(
-        "modifier held while armed is forgotten after keyless rearm",
-        true,
+        "modifier held across restart: still not bare",
         false,
+        Some(SHIFTED),
     );
     escape(false);
-    press(VK_LSHIFT.0, false);
+    shift(false);
+    escape(true);
+    check("after the modifier release bare Escape cancels", true, None);
+    escape(false);
+
+    // --- K2: modifier-only binding configured => never claimed ---
+    VETO.store(true, Ordering::SeqCst);
+    escape(true);
+    check("veto: armed bare Escape passes through", false, Some(BARE));
+    escape(false);
+    VETO.store(false, Ordering::SeqCst);
+    escape(true);
+    check("veto lifted: bare Escape cancels", true, None);
+    escape(false);
     thread::sleep(WAIT);
 
-    // Same, but both reconcile passes coalesce (both see the start request),
-    // so the backend is never disarmed or re-armed: the lifecycle epoch still
-    // forgets the modifier.
-    press(VK_LSHIFT.0, true);
-    thread::sleep(WAIT);
-    REQUESTED.store(false, Ordering::SeqCst);
-    EPOCH.fetch_add(1, Ordering::SeqCst);
-    REQUESTED.store(true, Ordering::SeqCst);
+    // --- K1: boundaries through the production watcher window ---
+    notify(WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK);
     escape(true);
     check(
-        "modifier held while armed is forgotten after coalesced restart",
-        true,
+        "locked: every key unknown, Escape passes through",
         false,
+        Some(BARE),
     );
     escape(false);
-    press(VK_LSHIFT.0, false);
+    thread::sleep(WAIT);
+    escape(true);
+    check(
+        "still locked after a seen release: no claim",
+        false,
+        Some(BARE),
+    );
+    escape(false);
+    thread::sleep(WAIT);
+    let source = escape_snapshot::source();
+    println!("probe thread source at unlock: {source:?}");
+    notify(WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK);
+    escape(true);
+    check(
+        "unlock with verified snapshot: bare Escape cancels",
+        true,
+        None,
+    );
+    escape(false);
+
+    // L1: Shift held into the lock, released while locked.
+    shift(true);
+    thread::sleep(WAIT);
+    notify(WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK);
+    shift(false);
+    thread::sleep(WAIT);
+    notify(WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK);
+    escape(true);
+    check(
+        "released during lock: snapshot says up, cancels",
+        true,
+        None,
+    );
+    escape(false);
+
+    // L1': Shift newly pressed while locked and held across unlock.
+    notify(WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK);
+    shift(true);
+    thread::sleep(WAIT);
+    notify(WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK);
+    escape(true);
+    check(
+        "pressed during lock, held at unlock: passes through",
+        false,
+        Some(SHIFTED),
+    );
+    escape(false);
+    shift(false);
+    escape(true);
+    check("after that release: cancels", true, None);
+    escape(false);
+
+    // L4: Escape held across suspend/resume.
+    arm(false);
+    escape(true);
+    check("idle Escape before suspend", false, Some(BARE));
+    notify(WM_POWERBROADCAST, PBT_APMSUSPEND);
+    notify(WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC);
+    arm(true);
+    escape(true);
+    check(
+        "Escape held across resume: repeat is not a fresh press",
+        false,
+        Some(BARE),
+    );
+    escape(false);
+    escape(true);
+    check("first press after its release cancels", true, None);
+    escape(false);
+    thread::sleep(WAIT);
+
+    // --- A real desktop switch: verified source vs a zero that is a failure ---
+    let original =
+        unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_SWITCHDESKTOP) }
+            .expect("open the current input desktop");
+    let other = unsafe {
+        CreateDesktopW(
+            w!("ShengxieEscapeProbe"),
+            PCWSTR::null(),
+            None,
+            DESKTOP_CONTROL_FLAGS(0),
+            DESKTOP_SWITCHDESKTOP.0,
+            None,
+        )
+    }
+    .expect("create a second desktop");
+    // Shift is held across the switch; nothing is injected while away.
+    shift(true);
+    thread::sleep(WAIT);
+    unsafe { SwitchDesktop(other) }.expect("switch to the second desktop");
+    thread::sleep(Duration::from_millis(500));
+    let away = escape_snapshot::source();
+    let read_away = escape_snapshot::snapshot(escape_state::snapshot_keys());
+    // Test-only raw read (outside the app tree): the failure mode the adapter
+    // must refuse. Shift is held, yet a call from a non-input desktop is zero.
+    let raw_shift = unsafe { GetAsyncKeyState(i32::from(VK_LSHIFT.0)) };
+    println!(
+        "other desktop active: source={away:?} snapshot={read_away:?} raw_lshift={raw_shift:#06x}"
+    );
+    assert_eq!(
+        away,
+        escape_snapshot::Source::Interrupted,
+        "another input desktop is detected"
+    );
+    assert_eq!(read_away, None, "a read that may have failed is refused");
+    unsafe { SwitchDesktop(original) }.expect("switch back");
+    thread::sleep(Duration::from_millis(500));
+    println!(
+        "back on the original desktop: source={:?}",
+        escape_snapshot::source()
+    );
+    escape(true);
+    check(
+        "Shift held across a desktop switch: snapshot says down, passes",
+        false,
+        Some(SHIFTED),
+    );
+    escape(false);
+    shift(false);
+    escape(true);
+    check("after the Shift release: cancels", true, None);
+    escape(false);
+    unsafe {
+        let _ = CloseDesktop(other);
+        let _ = CloseDesktop(original);
+    }
 }

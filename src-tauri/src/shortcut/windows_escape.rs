@@ -2,93 +2,91 @@
 //! A dynamically registered hotkey only knows its current registration; on
 //! Windows, even MOD_NOREPEAT can report an injected repeated down after
 //! unregister/register. Observe on one hook and only claim Escape while armed.
+//!
+//! Key state lives in `escape_state` and is tracked from edges across the
+//! whole process lifetime; starting or stopping a recording never forgets it.
+//! Session, power, desktop and foreground notifications mark observation as
+//! interrupted (every key unknown) and, once this thread can observe again, a
+//! single verified snapshot from `escape_snapshot` resolves the unknown keys.
 
+use super::escape_snapshot::{self, Source};
+use super::escape_state::{snapshot_keys, EscapeState};
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
-use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::RemoteDesktop::{
+    WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+};
 use windows::Win32::System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetMessageW, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
-    UnhookWindowsHookEx, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_UP, MSG, PM_NOREMOVE,
-    WH_KEYBOARD_LL, WM_QUIT,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    PeekMessageW, PostThreadMessageW, RegisterClassW, SetWindowsHookExW, TranslateMessage,
+    UnhookWindowsHookEx, EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND, HC_ACTION,
+    KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_UP, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
+    PBT_APMSUSPEND, PM_NOREMOVE, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WINEVENT_OUTOFCONTEXT, WM_POWERBROADCAST, WM_QUIT, WM_WTSSESSION_CHANGE, WNDCLASSW,
+    WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_CONNECT, WTS_REMOTE_DISCONNECT,
+    WTS_SESSION_LOCK, WTS_SESSION_LOGOFF, WTS_SESSION_LOGON, WTS_SESSION_UNLOCK,
 };
 
-const VK_ESCAPE: u32 = 0x1b;
-
-#[derive(Default)]
-struct EscapeEdge {
-    down: bool,
-    claimed: bool,
-    modifiers: u16,
-    was_armed: bool,
-    seen_arm: u64,
-}
-
-impl EscapeEdge {
-    // Returns (notify coordinator, suppress delivery to the next hook).
-    fn observe(
-        &mut self,
-        vk: u32,
-        up: bool,
-        alt_down: bool,
-        armed: bool,
-        arm: u64,
-    ) -> (bool, bool) {
-        // Modifier state is tracked from edges, never polled (handy-keys keeps
-        // swallowed keys out of the async key state). A release on the secure
-        // desktop (Win+L, UAC) or in an elevated window never reaches this
-        // hook, so forget modifiers whenever cancellation becomes armed: a lost
-        // release can then block bare Esc for at most the current arm. `arm`
-        // counts set_armed(true) calls, so a disarm/rearm with no keystroke in
-        // between (e.g. a recording started by mouse) still resets. Alt is
-        // also gated by LLKHF_ALTDOWN, which Windows keeps for a held Alt.
-        if armed && (!self.was_armed || arm != self.seen_arm) {
-            self.modifiers = 0;
-            self.seen_arm = arm;
-        }
-        self.was_armed = armed;
-        if vk != VK_ESCAPE {
-            // VK_SHIFT..VK_MENU, left/right Windows and left/right Shift/Ctrl/Alt.
-            let bit = match vk {
-                0x10..=0x12 => 1 << (vk - 0x10),
-                0x5b..=0x5c => 1 << (vk - 0x5b + 3),
-                0xa0..=0xa5 => 1 << (vk - 0xa0 + 5),
-                _ => 0,
-            };
-            if up {
-                self.modifiers &= !bit;
-            } else {
-                self.modifiers |= bit;
-            }
-            return (false, false);
-        }
-        if up {
-            self.down = false;
-            let claimed = std::mem::take(&mut self.claimed);
-            return (false, armed && claimed);
-        }
-        if self.down {
-            return (false, armed && self.claimed);
-        }
-        self.down = true;
-        self.claimed = armed && self.modifiers == 0 && !alt_down;
-        (self.claimed, self.claimed)
-    }
-}
+/// Class name of the hidden watcher window; also lets the Windows probe find it.
+pub(super) const WATCHER_CLASS: &str = "ShengxieEscapeWatcher";
 
 struct Context {
     armed: Arc<AtomicBool>,
-    arm: Arc<AtomicU64>,
     requested: &'static AtomicBool,
-    epoch: &'static AtomicU64,
-    edge: EscapeEdge,
+    veto: &'static AtomicBool,
+    state: EscapeState,
     on_press: Box<dyn Fn() + Send>,
 }
 
 thread_local! {
     static CONTEXT: RefCell<Option<Context>> = const { RefCell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+enum Signal {
+    /// Observation stops (lock, logoff, disconnect, suspend).
+    Away,
+    /// The session or machine comes back; any interruption may have been
+    /// missed, so forget, then resync if this thread can observe.
+    Return,
+    /// Desktop or foreground changed: interrupt on positive evidence, resync
+    /// if interrupted and observable again, otherwise leave state alone.
+    Recheck,
+}
+
+fn on_signal(signal: Signal) {
+    CONTEXT.with(|context| {
+        let mut context = context.borrow_mut();
+        let Some(context) = context.as_mut() else {
+            return;
+        };
+        let state = &mut context.state;
+        match signal {
+            Signal::Away => {
+                state.interrupt();
+                return;
+            }
+            Signal::Return => state.interrupt(),
+            Signal::Recheck => {}
+        }
+        match escape_snapshot::source() {
+            Source::Interrupted => state.interrupt(),
+            Source::Valid(_) if state.needs_resync() => {
+                // Read once per interruption; a failed read stays unknown
+                // until the next notification.
+                if let Some(snapshot) = escape_snapshot::snapshot(snapshot_keys()) {
+                    state.resync(snapshot);
+                }
+            }
+            Source::Valid(_) | Source::Undetermined => {}
+        }
+    });
 }
 
 unsafe extern "system" fn keyboard_hook(code: i32, message: WPARAM, value: LPARAM) -> LRESULT {
@@ -100,24 +98,19 @@ unsafe extern "system" fn keyboard_hook(code: i32, message: WPARAM, value: LPARA
             let Some(context) = context.as_mut() else {
                 return false;
             };
-            let (press, suppress) = context.edge.observe(
+            let decision = context.state.observe(
                 key.vkCode,
                 key.flags.contains(LLKHF_UP),
                 key.flags.contains(LLKHF_ALTDOWN),
                 context.armed.load(Ordering::SeqCst) && context.requested.load(Ordering::SeqCst),
-                // Both counters only grow, so the sum changes whenever either
-                // a backend arm or a lifecycle request (even a coalesced one) happens.
-                context
-                    .arm
-                    .load(Ordering::SeqCst)
-                    .wrapping_add(context.epoch.load(Ordering::SeqCst)),
+                context.veto.load(Ordering::SeqCst),
             );
-            if press {
+            if decision.notify {
                 // The only production callback sends a coordinator message;
                 // never do recording or UI work inside the hook.
                 (context.on_press)();
             }
-            suppress
+            decision.suppress
         });
         if suppress {
             return LRESULT(1);
@@ -126,25 +119,98 @@ unsafe extern "system" fn keyboard_hook(code: i32, message: WPARAM, value: LPARA
     unsafe { CallNextHookEx(None, code, message, value) }
 }
 
+unsafe extern "system" fn watcher_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_WTSSESSION_CHANGE => match wparam.0 as u32 {
+            WTS_SESSION_LOCK
+            | WTS_SESSION_LOGOFF
+            | WTS_CONSOLE_DISCONNECT
+            | WTS_REMOTE_DISCONNECT => on_signal(Signal::Away),
+            WTS_SESSION_UNLOCK | WTS_SESSION_LOGON | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT => {
+                on_signal(Signal::Return)
+            }
+            _ => {}
+        },
+        WM_POWERBROADCAST => match wparam.0 as u32 {
+            PBT_APMSUSPEND => on_signal(Signal::Away),
+            PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => on_signal(Signal::Return),
+            _ => {}
+        },
+        _ => {}
+    }
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+unsafe extern "system" fn win_event(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    on_signal(Signal::Recheck);
+}
+
+/// Hidden top-level window: receives session changes and, unlike a
+/// message-only window, the WM_POWERBROADCAST broadcast.
+unsafe fn create_watcher(module: HINSTANCE) -> Option<HWND> {
+    let class: Vec<u16> = WATCHER_CLASS.encode_utf16().chain([0]).collect();
+    let class_info = WNDCLASSW {
+        lpfnWndProc: Some(watcher_proc),
+        hInstance: module,
+        lpszClassName: PCWSTR(class.as_ptr()),
+        ..Default::default()
+    };
+    unsafe {
+        RegisterClassW(&class_info);
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            PCWSTR(class.as_ptr()),
+            PCWSTR::null(),
+            WINDOW_STYLE::default(),
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(module),
+            None,
+        )
+        .ok()?;
+        // Without session notifications, desktop-switch events still mark the
+        // lock screen as an interruption.
+        let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+        Some(hwnd)
+    }
+}
+
 /// Process-lifetime Windows observer. No idle keystroke is consumed and no
 /// keystrokes are recorded. Arming changes capture behavior, not hook identity.
 pub(super) struct WindowsEscape {
     armed: Arc<AtomicBool>,
-    arm: Arc<AtomicU64>,
     thread_id: u32,
     worker: Option<JoinHandle<()>>,
 }
 
 impl WindowsEscape {
+    /// `veto` is true while a configured binding can hide its modifiers from
+    /// this hook (a modifier-only handy-keys binding); Escape is then never
+    /// claimed and the visible cancel actions remain the only cancel.
     pub(super) fn start(
         requested: &'static AtomicBool,
-        epoch: &'static AtomicU64,
+        veto: &'static AtomicBool,
         on_press: impl Fn() + Send + 'static,
     ) -> Result<Self, String> {
         let armed = Arc::new(AtomicBool::new(false));
         let worker_armed = Arc::clone(&armed);
-        let arm = Arc::new(AtomicU64::new(0));
-        let worker_arm = Arc::clone(&arm);
         let (ready, result) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("dictation-escape".into())
@@ -152,10 +218,9 @@ impl WindowsEscape {
                 CONTEXT.with(|context| {
                     *context.borrow_mut() = Some(Context {
                         armed: worker_armed,
-                        arm: worker_arm,
                         requested,
-                        epoch,
-                        edge: EscapeEdge::default(),
+                        veto,
+                        state: EscapeState::default(),
                         on_press: Box::new(on_press),
                     });
                 });
@@ -163,42 +228,66 @@ impl WindowsEscape {
                 unsafe {
                     // Create the thread message queue before reporting readiness.
                     let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
-                    let hook = GetModuleHandleW(None).and_then(|module| {
-                        SetWindowsHookExW(
-                            WH_KEYBOARD_LL,
-                            Some(keyboard_hook),
-                            Some(HINSTANCE(module.0)),
-                            0,
-                        )
-                    });
-                    match hook {
-                        Ok(hook) => {
-                            if ready.send(Ok(GetCurrentThreadId())).is_ok() {
-                                while GetMessageW(&mut message, None, 0, 0).0 > 0 {}
-                            }
-                            let _ = UnhookWindowsHookEx(hook);
-                        }
+                    let module = match GetModuleHandleW(None) {
+                        Ok(module) => HINSTANCE(module.0),
                         Err(error) => {
                             let _ = ready.send(Err(error.to_string()));
+                            return;
+                        }
+                    };
+                    let hook =
+                        SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), Some(module), 0);
+                    let hook = match hook {
+                        Ok(hook) => hook,
+                        Err(error) => {
+                            let _ = ready.send(Err(error.to_string()));
+                            return;
+                        }
+                    };
+                    let watcher = create_watcher(module);
+                    let events =
+                        [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_DESKTOPSWITCH].map(|event| {
+                            SetWinEventHook(
+                                event,
+                                event,
+                                None,
+                                Some(win_event),
+                                0,
+                                0,
+                                WINEVENT_OUTOFCONTEXT,
+                            )
+                        });
+                    // Observation begins here: resolve the initial unknown
+                    // state once, like a return from an interruption.
+                    on_signal(Signal::Return);
+                    if ready.send(Ok(GetCurrentThreadId())).is_ok() {
+                        while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+                            let _ = TranslateMessage(&message);
+                            DispatchMessageW(&message);
                         }
                     }
+                    for event in events {
+                        if !event.is_invalid() {
+                            let _ = UnhookWinEvent(event);
+                        }
+                    }
+                    if let Some(hwnd) = watcher {
+                        let _ = WTSUnRegisterSessionNotification(hwnd);
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    let _ = UnhookWindowsHookEx(hook);
                 }
             })
             .map_err(|error| error.to_string())?;
         let thread_id = result.recv().map_err(|error| error.to_string())??;
         Ok(Self {
             armed,
-            arm,
             thread_id,
             worker: Some(worker),
         })
     }
 
     pub(super) fn set_armed(&self, armed: bool) {
-        if armed {
-            // Bump before arming so any key seen armed also sees the new arm.
-            self.arm.fetch_add(1, Ordering::SeqCst);
-        }
         self.armed.store(armed, Ordering::SeqCst);
     }
 }
