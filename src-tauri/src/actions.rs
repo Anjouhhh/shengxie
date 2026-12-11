@@ -1241,7 +1241,7 @@ impl ShortcutAction for TranscribeAction {
                             if final_text.is_empty() {
                                 finish_without_text(
                                     &ah,
-                                    session,
+                                    owner,
                                     input_silent,
                                     sample_count,
                                     stop_time,
