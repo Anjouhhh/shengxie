@@ -526,7 +526,66 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
     }
 }
 
-fn show_overlay_state(app_handle: &AppHandle, state: &str) {
+/// Who an overlay state belongs to: the recording session that produced it
+/// and that sentence's ticket, if it has one (the overlay's cancel button
+/// names it). Fixed by the producer when it decides to show a phase, and
+/// carried unchanged to the screen (RAK-16): nothing fills it in later from
+/// whatever sentence happens to be current.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverlayOwner {
+    pub session: u64,
+    pub sentence: Option<u64>,
+}
+
+impl OverlayOwner {
+    /// Whether a state this owner produced may still reach the screen: only
+    /// while its session still owns the overlay. A state that arrives after a
+    /// newer recording took the overlay over (or after the overlay was given
+    /// back to someone else) is stale and is dropped, so it never covers the
+    /// newer sentence or hands its own ticket to the newer sentence's button.
+    pub fn is_current(self, ui_session: u64) -> bool {
+        self.session == ui_session
+    }
+
+    /// The `show-overlay` payload: the state with the ticket it belongs to, in
+    /// one event, so the overlay can never pair a state with another
+    /// sentence's ticket.
+    pub fn show(self, state: &str) -> OverlayShow {
+        OverlayShow {
+            state: state.to_string(),
+            sentence: self.sentence,
+        }
+    }
+}
+
+/// One `show-overlay` event: a state and the sentence it shows (none for a
+/// notice, which has no cancel button).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct OverlayShow {
+    pub state: String,
+    pub sentence: Option<u64>,
+}
+
+/// Whether `owner` still owns the overlay. Runs on the main thread, where
+/// every show and owner-scoped hide is applied in order.
+fn owner_admitted(owner: Option<OverlayOwner>) -> bool {
+    match owner {
+        None => true,
+        Some(owner) => {
+            let current = owner.is_current(crate::actions::ui_session());
+            if !current {
+                log::debug!(
+                    "Dropping a stale overlay update from session {} (sentence {:?})",
+                    owner.session,
+                    owner.sentence
+                );
+            }
+            current
+        }
+    }
+}
+
+fn show_overlay_state(app_handle: &AppHandle, state: &str, owner: OverlayOwner) {
     // Whether the overlay shows at all is governed by overlay_style; position
     // only chooses Top vs Bottom placement. Checked here (off the main thread)
     // so the common overlay-disabled case never pays for a main-thread hop.
@@ -534,8 +593,9 @@ fn show_overlay_state(app_handle: &AppHandle, state: &str) {
     if settings.overlay_style == OverlayStyle::None {
         return;
     }
+    // A recording or transcribing session is on the overlay (this one, or a
+    // newer one if this state turns out stale below).
     OVERLAY_SESSION_SHOWING.store(true, Ordering::SeqCst);
-    OVERLAY_SESSION_LIVE.store(is_live_state(state), Ordering::SeqCst);
 
     // The rest queries monitors and the cursor and mutates window geometry. On
     // Linux the monitor/cursor lookups hit GDK/Xlib on the process's shared X11
@@ -547,15 +607,19 @@ fn show_overlay_state(app_handle: &AppHandle, state: &str) {
     // inline when already on the main thread, so this never deadlocks.
     let handle = app_handle.clone();
     let state = state.to_string();
-    // The sentence whose overlay this is, read now on the caller's thread
-    // (the show below is queued). Sent with it, so the cancel button always
-    // names what is on screen.
-    let sentence = crate::actions::sentence_showing();
-    let _ = app_handle
-        .run_on_main_thread(move || show_overlay_state_on_main(&handle, &state, sentence));
+    let _ = app_handle.run_on_main_thread(move || {
+        // Decided where it is applied: a newer recording may have taken the
+        // overlay over while this show was queued.
+        if !owner_admitted(Some(owner)) {
+            return;
+        }
+        OVERLAY_SESSION_LIVE.store(is_live_state(&state), Ordering::SeqCst);
+        show_overlay_state_on_main(&handle, owner.show(&state));
+    });
 }
 
-fn show_overlay_state_on_main(app_handle: &AppHandle, state: &str, sentence: Option<u64>) {
+fn show_overlay_state_on_main(app_handle: &AppHandle, show: OverlayShow) {
+    let state = show.state.as_str();
     // Size the overlay for this state (compact vs. streaming), then position it.
     let (width, height) = overlay_dimensions(state);
     if let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") {
@@ -637,10 +701,9 @@ fn show_overlay_state_on_main(app_handle: &AppHandle, state: &str, sentence: Opt
             );
         }
 
-        // Right before the state it belongs to, on the same window: the
-        // overlay adopts it when it renders that state.
-        let _ = overlay_window.emit("overlay-sentence", sentence);
-        let _ = overlay_window.emit("show-overlay", state);
+        // The state and its sentence travel together: the overlay adopts the
+        // sentence only when it renders this state.
+        let _ = overlay_window.emit("show-overlay", &show);
     }
 }
 
@@ -662,43 +725,57 @@ pub fn emit_recording_ready(app_handle: &AppHandle) {
 }
 
 /// Shows the recording overlay window with fade-in animation
-pub fn show_recording_overlay(app_handle: &AppHandle) {
-    show_overlay_state(app_handle, "recording");
+pub fn show_recording_overlay(app_handle: &AppHandle, owner: OverlayOwner) {
+    show_overlay_state(app_handle, "recording", owner);
 }
 
 /// Shows the larger streaming overlay that displays live transcription text
-pub fn show_streaming_overlay(app_handle: &AppHandle) {
-    show_overlay_state(app_handle, "streaming");
+pub fn show_streaming_overlay(app_handle: &AppHandle, owner: OverlayOwner) {
+    show_overlay_state(app_handle, "streaming", owner);
 }
 
 /// Shows the transcribing overlay window
-pub fn show_transcribing_overlay(app_handle: &AppHandle) {
-    show_overlay_state(app_handle, "transcribing");
+pub fn show_transcribing_overlay(app_handle: &AppHandle, owner: OverlayOwner) {
+    show_overlay_state(app_handle, "transcribing", owner);
 }
 
 /// Shows the processing overlay window
-pub fn show_processing_overlay(app_handle: &AppHandle) {
-    show_overlay_state(app_handle, "processing");
+pub fn show_processing_overlay(app_handle: &AppHandle, owner: OverlayOwner) {
+    show_overlay_state(app_handle, "processing", owner);
 }
 
 /// Shows `notice` in place of the session's overlay and fades it after
 /// [`NOTICE_HOLD`] unless something newer has shown. With the overlay off, it
 /// still hides the session's overlay in case the setting changed mid-session.
-pub fn show_overlay_notice(app_handle: &AppHandle, notice: &Notice) {
+pub fn show_overlay_notice(app_handle: &AppHandle, notice: &Notice, owner: Option<OverlayOwner>) {
     if !OVERLAY_ENABLED.load(Ordering::Relaxed) {
-        hide_recording_overlay(app_handle);
+        match owner {
+            Some(owner) => hide_overlay_for(app_handle, owner),
+            None => hide_recording_overlay(app_handle),
+        }
         return;
     }
-    OVERLAY_SESSION_SHOWING.store(false, Ordering::SeqCst);
 
-    let state = notice_state(OVERLAY_SESSION_LIVE.load(Ordering::SeqCst));
     let handle = app_handle.clone();
     let notice = notice.clone();
-    let sentence = crate::actions::sentence_showing();
     // On the main thread for the same reason as show_overlay_state.
     let _ = app_handle.run_on_main_thread(move || {
+        // A notice about a sentence that no longer owns the overlay must not
+        // cover the newer one; it is still raised in the app (see notices).
+        if !owner_admitted(owner) {
+            return;
+        }
+        OVERLAY_SESSION_SHOWING.store(false, Ordering::SeqCst);
+        let state = notice_state(OVERLAY_SESSION_LIVE.load(Ordering::SeqCst));
         let _ = handle.emit_to("recording_overlay", "overlay-notice", notice);
-        show_overlay_state_on_main(&handle, state, sentence);
+        // A notice has no cancel button: it names no sentence.
+        show_overlay_state_on_main(
+            &handle,
+            OverlayShow {
+                state: state.to_string(),
+                sentence: None,
+            },
+        );
 
         let generation = OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst);
         OVERLAY_NOTICE_GENERATION.store(generation, Ordering::SeqCst);
@@ -788,6 +865,18 @@ static OVERLAY_SESSION_SHOWING: AtomicBool = AtomicBool::new(false);
 /// Whether the overlay's current session uses the Live window. The style alone
 /// can't say: a model that doesn't stream gets the compact pill under Live too.
 static OVERLAY_SESSION_LIVE: AtomicBool = AtomicBool::new(false);
+
+/// Hides the overlay for `owner`'s sentence, in order with its shows on the
+/// main thread, unless a newer recording has taken the overlay over by then
+/// (that recording's overlay stays).
+pub fn hide_overlay_for(app_handle: &AppHandle, owner: OverlayOwner) {
+    let handle = app_handle.clone();
+    let _ = app_handle.run_on_main_thread(move || {
+        if owner_admitted(Some(owner)) {
+            hide_recording_overlay(&handle);
+        }
+    });
+}
 
 /// Hides the recording overlay window with fade-out animation
 pub fn hide_recording_overlay(app_handle: &AppHandle) {

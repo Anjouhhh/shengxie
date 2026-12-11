@@ -2809,6 +2809,216 @@ mod tests {
             assert_eq!(state.on_cancel_sentence(b), CancelScope::Ignored);
         }
 
+        /// RAK-16 M1 QA (aae908b): an overlay state carries the owner its
+        /// producer fixed (session and ticket) and is applied only while
+        /// that session still owns the overlay. The screen below applies
+        /// states in main-thread order the way `overlay.rs` does; the click
+        /// sends whatever ticket the shown state came with.
+        mod producer_owned_states {
+            use super::*;
+            use crate::overlay::{OverlayOwner, OverlayShow};
+
+            #[derive(Default)]
+            struct Screen {
+                /// `actions::UI_SESSION`: the session owning the overlay.
+                ui_session: u64,
+                shown: Option<OverlayShow>,
+            }
+
+            impl Screen {
+                /// A show as applied on the main thread.
+                fn apply(&mut self, owner: OverlayOwner, state: &str) {
+                    if owner.is_current(self.ui_session) {
+                        self.shown = Some(owner.show(state));
+                    }
+                }
+
+                fn phase(&self) -> &str {
+                    self.shown.as_ref().map_or("hidden", |s| s.state.as_str())
+                }
+
+                /// The ticket the × sends (none: it does nothing).
+                fn click(&self) -> Option<u64> {
+                    self.shown.as_ref().and_then(|s| s.sentence)
+                }
+            }
+
+            fn owner(session: u64, ticket: u64) -> OverlayOwner {
+                OverlayOwner {
+                    session,
+                    sentence: Some(ticket),
+                }
+            }
+
+            /// QA's A→B order: A passed `owns_ui(A)` and produced its
+            /// processing state; B's start took the overlay before that state
+            /// was applied. Either main-thread order of A's and B's shows.
+            #[test]
+            fn stale_a_phase_never_reaches_b_overlay_or_its_ticket() {
+                for b_show_first in [false, true] {
+                    let mut state = CoordinatorState::new();
+                    let now = Instant::now();
+                    let mut screen = Screen::default();
+                    let (session_a, session_b) = (1, 2);
+
+                    let a = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+                    screen.ui_session = session_a;
+                    screen.apply(owner(session_a, a), "recording");
+                    screen.apply(owner(session_a, a), "transcribing");
+                    // A's worker decides to show processing (fixed owner A).
+                    let a_processing = owner(session_a, a);
+
+                    // B starts: the overlay is B's from here.
+                    assert!(matches!(
+                        state.on_input(ptt_input(true), now + ms(600)),
+                        Some(Effect::Start { .. })
+                    ));
+                    state.on_start_result(BINDING, true);
+                    let b = state.ui_owner.expect("B owns the overlay");
+                    screen.ui_session = session_b;
+
+                    if b_show_first {
+                        screen.apply(owner(session_b, b), "recording");
+                        screen.apply(a_processing, "processing");
+                        assert_eq!((screen.phase(), screen.click()), ("recording", Some(b)));
+                    } else {
+                        screen.apply(a_processing, "processing");
+                        // A's last admitted state is still up, with A's own
+                        // ticket: a click there is stale and cancels nothing.
+                        assert_eq!((screen.phase(), screen.click()), ("transcribing", Some(a)));
+                        assert_eq!(
+                            state.on_cancel_sentence(screen.click().unwrap()),
+                            CancelScope::Ignored
+                        );
+                        assert_eq!(state.in_flight, [a]);
+                        assert!(matches!(state.stage, Stage::Recording(_)));
+                        screen.apply(owner(session_b, b), "recording");
+                        assert_eq!((screen.phase(), screen.click()), ("recording", Some(b)));
+                    }
+                    assert_ne!(screen.phase(), "processing", "A's stale phase never shows");
+
+                    // The × on what is shown (B recording) drops only B.
+                    assert_eq!(
+                        state.on_cancel_sentence(screen.click().unwrap()),
+                        CancelScope::QueuedRecording
+                    );
+                    assert_eq!(state.in_flight, [a], "A survives");
+                    assert_eq!(state.stage, Stage::Processing);
+                    state.hand_back_ui(Some(a));
+                    assert!(state.on_processing_finished(a), "A ends once");
+                    assert_eq!(state.stage, Stage::Idle);
+                }
+            }
+
+            /// QA's B→C order: A is done, B processes with its turn and C
+            /// records. B's processing state produced before C started is
+            /// applied after: it never takes C's ticket, so no click on what
+            /// is shown can drop C by mistake.
+            #[test]
+            fn stale_b_phase_never_carries_c_ticket() {
+                for c_show_first in [false, true] {
+                    let mut state = CoordinatorState::new();
+                    let now = Instant::now();
+                    let mut screen = Screen::default();
+                    let (session_a, session_b, session_c) = (1, 2, 3);
+
+                    let a = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+                    screen.ui_session = session_a;
+                    screen.apply(owner(session_a, a), "transcribing");
+                    let b = ticket_of(&ptt_sentence(&mut state, now + ms(600), ms(500)));
+                    screen.ui_session = session_b;
+                    screen.apply(owner(session_b, b), "recording");
+                    screen.apply(owner(session_b, b), "transcribing");
+                    state.on_processing_finished(a);
+                    assert_eq!(state.in_flight, [b], "B is current");
+                    let b_processing = owner(session_b, b);
+
+                    // C starts recording behind B.
+                    assert!(matches!(
+                        state.on_input(ptt_input(true), now + ms(2_000)),
+                        Some(Effect::Start { .. })
+                    ));
+                    state.on_start_result(BINDING, true);
+                    let c = state.ui_owner.expect("C owns the overlay");
+                    assert_ne!(c, b);
+                    screen.ui_session = session_c;
+
+                    if c_show_first {
+                        screen.apply(owner(session_c, c), "recording");
+                        screen.apply(b_processing, "processing");
+                    } else {
+                        screen.apply(b_processing, "processing");
+                        assert_eq!((screen.phase(), screen.click()), ("transcribing", Some(b)));
+                        // Two late clicks on B's overlay, with B's own ticket.
+                        for _ in 0..2 {
+                            assert_eq!(
+                                state.on_cancel_sentence(screen.click().unwrap()),
+                                CancelScope::Ignored
+                            );
+                        }
+                        assert_eq!(state.in_flight, [b]);
+                        screen.apply(owner(session_c, c), "recording");
+                    }
+                    assert_eq!((screen.phase(), screen.click()), ("recording", Some(c)));
+                    // B is still live and current; nothing has dropped C.
+                    assert!(state.is_live(b));
+                    assert!(matches!(state.stage, Stage::Recording(_)));
+                    assert_eq!(state.recording_ticket, Some(c));
+                    // Only a click on C's own overlay drops C, and only C.
+                    assert_eq!(
+                        state.on_cancel_sentence(screen.click().unwrap()),
+                        CancelScope::QueuedRecording
+                    );
+                    assert!(state.is_live(b), "B survives");
+                }
+            }
+
+            /// A handed back after B is dropped: its own record names it, so
+            /// its overlay follows its later phases and ends; a stale state of
+            /// the dropped B can't come back, and a click cancels A alone.
+            #[test]
+            fn handed_back_a_follows_its_phases_and_b_stays_gone() {
+                let mut state = CoordinatorState::new();
+                let now = Instant::now();
+                let mut screen = Screen::default();
+                let (session_a, session_b) = (1, 2);
+                let a = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+                screen.ui_session = session_a;
+                screen.apply(owner(session_a, a), "transcribing");
+                assert!(matches!(
+                    state.on_input(ptt_input(true), now + ms(600)),
+                    Some(Effect::Start { .. })
+                ));
+                state.on_start_result(BINDING, true);
+                let b = state.ui_owner.unwrap();
+                screen.ui_session = session_b;
+                let b_recording = owner(session_b, b);
+                screen.apply(b_recording, "recording");
+
+                assert_eq!(
+                    state.on_cancel_sentence(screen.click().unwrap()),
+                    CancelScope::QueuedRecording
+                );
+                // restore_sentence_ui: A's session owns the overlay again and
+                // shows A's real phase with A's own ticket.
+                state.hand_back_ui(Some(a));
+                screen.ui_session = session_a;
+                screen.apply(owner(session_a, a), "transcribing");
+                // A state B had queued arrives late: dropped.
+                screen.apply(b_recording, "recording");
+                assert_eq!((screen.phase(), screen.click()), ("transcribing", Some(a)));
+                screen.apply(owner(session_a, a), "processing");
+                assert_eq!((screen.phase(), screen.click()), ("processing", Some(a)));
+                // Repeated clicks on B's old ticket cancel nothing.
+                assert_eq!(state.on_cancel_sentence(b), CancelScope::Ignored);
+                assert_eq!(
+                    state.on_cancel_sentence(screen.click().unwrap()),
+                    CancelScope::All
+                );
+                assert_eq!(state.on_cancel_sentence(a), CancelScope::Ignored, "repeat");
+            }
+        }
+
         /// A failed queued start keeps whichever sentence still owns the UI.
         #[test]
         fn failed_queued_start_leaves_ownership_to_the_executor() {

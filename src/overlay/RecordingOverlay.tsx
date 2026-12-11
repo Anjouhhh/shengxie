@@ -24,6 +24,10 @@ type OverlayState =
   | "notice"
   | "live_notice";
 
+// One show-overlay event: the state and the sentence it shows (null for a
+// notice, which has no cancel button), sent together by the backend.
+type OverlayShow = { state: OverlayState; sentence: number | null };
+
 const isNoticeState = (state: OverlayState) =>
   state === "notice" || state === "live_notice";
 
@@ -83,11 +87,11 @@ const RecordingOverlay: React.FC = () => {
   const [noticeWidth, setNoticeWidth] = useState<number>();
   const noticeProbeRef = useRef<HTMLSpanElement>(null);
   const fadeTimerRef = useRef<ReturnType<typeof setTimeout>>();
-  // The sentence this overlay shows. The backend names it right before each
-  // show-overlay; it is adopted only together with the state it came with, so
-  // the cancel button always names what is on screen. Without one the button
+  // The sentence this overlay shows. Each show-overlay carries the state and
+  // the sentence it belongs to in one payload, fixed by the backend where the
+  // state was produced; it is adopted only when that state renders, so the
+  // cancel button always names what is on screen. Without one the button
   // does nothing, and the backend ignores a sentence that has moved on.
-  const incomingSentenceRef = useRef<number | null>(null);
   const sentenceRef = useRef<number | null>(null);
   const overlayEventRef = useRef(0);
 
@@ -106,56 +110,51 @@ const RecordingOverlay: React.FC = () => {
         setNotice(event.payload);
       });
 
-      const unlistenSentence = await listen<number | null>(
-        "overlay-sentence",
-        (event) => {
-          incomingSentenceRef.current = event.payload;
+      const unlistenShow = await listen<OverlayShow>(
+        "show-overlay",
+        async (event) => {
+          const { state: overlayState, sentence } = event.payload;
+          const shown = ++overlayEventRef.current;
+          clearTimeout(fadeTimerRef.current);
+          if (!isNoticeState(overlayState)) setNotice(null);
+          // Reset synchronously before settings I/O. A fast microphone can emit
+          // recording-ready while the awaits below are in flight; resetting after
+          // them would overwrite that event and leave the overlay stuck arming.
+          if (overlayState === "recording" || overlayState === "streaming") {
+            setCaptureReady(false);
+            smoothedLevelsRef.current = Array(16).fill(0);
+            setLevels(Array(WAVE_BARS).fill(0));
+            setStreamText({ committed: "", tentative: "" });
+          }
+
+          await syncLanguageFromSettings();
+          // The Live panel flows downward from a top overlay and upward from a
+          // bottom one; read the placement so the layout can flip to match.
+          try {
+            const settings = await commands.getAppSettings();
+            if (settings.status === "ok") {
+              setPosition(
+                settings.data.overlay_position === "top" ? "top" : "bottom",
+              );
+            }
+          } catch {
+            // Keep the previous/default placement if settings can't be read.
+          }
+          // A newer show or a hide came while the settings were read: it owns
+          // the overlay and its button now.
+          if (shown !== overlayEventRef.current) return;
+          setState(overlayState);
+          sentenceRef.current = sentence;
+          if (overlayState === "streaming") {
+            setPhase("listening");
+            setWorkKind("transcribing");
+            setElapsed(0);
+            setLoadNoticeShown(false);
+            setSession((s) => s + 1); // remount the card fresh for this session
+          }
+          setIsVisible(true);
         },
       );
-
-      const unlistenShow = await listen("show-overlay", async (event) => {
-        const overlayState = event.payload as OverlayState;
-        const sentence = incomingSentenceRef.current;
-        const shown = ++overlayEventRef.current;
-        clearTimeout(fadeTimerRef.current);
-        if (!isNoticeState(overlayState)) setNotice(null);
-        // Reset synchronously before settings I/O. A fast microphone can emit
-        // recording-ready while the awaits below are in flight; resetting after
-        // them would overwrite that event and leave the overlay stuck arming.
-        if (overlayState === "recording" || overlayState === "streaming") {
-          setCaptureReady(false);
-          smoothedLevelsRef.current = Array(16).fill(0);
-          setLevels(Array(WAVE_BARS).fill(0));
-          setStreamText({ committed: "", tentative: "" });
-        }
-
-        await syncLanguageFromSettings();
-        // The Live panel flows downward from a top overlay and upward from a
-        // bottom one; read the placement so the layout can flip to match.
-        try {
-          const settings = await commands.getAppSettings();
-          if (settings.status === "ok") {
-            setPosition(
-              settings.data.overlay_position === "top" ? "top" : "bottom",
-            );
-          }
-        } catch {
-          // Keep the previous/default placement if settings can't be read.
-        }
-        // A newer show or a hide came while the settings were read: it owns
-        // the overlay and its button now.
-        if (shown !== overlayEventRef.current) return;
-        setState(overlayState);
-        sentenceRef.current = sentence;
-        if (overlayState === "streaming") {
-          setPhase("listening");
-          setWorkKind("transcribing");
-          setElapsed(0);
-          setLoadNoticeShown(false);
-          setSession((s) => s + 1); // remount the card fresh for this session
-        }
-        setIsVisible(true);
-      });
 
       const unlistenHide = await listen("hide-overlay", () => {
         overlayEventRef.current += 1;
@@ -228,7 +227,6 @@ const RecordingOverlay: React.FC = () => {
       return () => {
         unlistenNotice();
         unlistenShow();
-        unlistenSentence();
         unlistenHide();
         unlistenReady();
         unlistenLevel();

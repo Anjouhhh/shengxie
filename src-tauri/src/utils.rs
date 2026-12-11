@@ -244,6 +244,9 @@ pub fn discard_queued_recording(
     // button); one that has already ended is not shown again.
     let restored = survivor.filter(|&ticket| crate::actions::restore_sentence_ui(app, ticket));
     if restored.is_none() {
+        // Nobody owns them now, so a state the discarded take had queued
+        // can't bring its overlay back.
+        crate::actions::release_ui_owner();
         hide_recording_overlay(app);
         set_tray_state(app, crate::tray::TrayIconState::Idle);
     }

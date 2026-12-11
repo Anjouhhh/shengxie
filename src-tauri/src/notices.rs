@@ -173,7 +173,16 @@ fn publish(app: &AppHandle, active: &[Notice], raised: Option<Notice>) {
 /// overlay.
 pub fn raise(app: &AppHandle, notice: Notice) {
     if notice.source == NoticeSource::Dictation {
-        overlay::show_overlay_notice(app, &notice);
+        overlay::show_overlay_notice(app, &notice, None);
+    }
+    raise_without_overlay(app, notice);
+}
+
+/// [`raise`] for one sentence's dictation: the overlay shows the notice only
+/// if that sentence still owns it when the notice gets there.
+pub fn raise_for(app: &AppHandle, notice: Notice, owner: overlay::OverlayOwner) {
+    if notice.source == NoticeSource::Dictation {
+        overlay::show_overlay_notice(app, &notice, Some(owner));
     }
     raise_without_overlay(app, notice);
 }

@@ -352,7 +352,7 @@
           },
           "cancel": {
             "name": "Cancel Shortcut",
-            "description": "The keyboard shortcut to cancel the current recording. On Windows, while the transcribe shortcut is modifier keys only (such as the default Right Alt), Escape does not cancel and goes to the app you are using; with other shortcuts, Escape cancels only when it is clearly pressed on its own. You can also use × on the overlay (cancels only the sentence it shows; not available with the overlay off) or \"Cancel all\" in the tray."
+            "description": "The keyboard shortcut to cancel the current recording. On Windows, while the transcribe shortcut is modifier keys only (such as the default Right Alt), Escape does not cancel and goes to the app you are using. With other shortcuts, Escape cancels only when Shengxie can tell it is pressed on its own: after Shengxie starts, and after the screen locks, the computer sleeps, the desktop switches or you switch to an app running as administrator, it must see each of the left and right Shift, Ctrl, Alt and Windows keys released once. If your keyboard lacks any of them (many laptops have no right Windows key), or Shengxie never receives its release, Escape may never cancel and goes to the app you are using. Ways to cancel that always work: × on the overlay cancels only the sentence the overlay shows (while you record a next sentence, only that one; the earlier sentence still finishes; there is no × with the overlay off). \"Cancel all\" in the tray cancels every sentence being recorded, waiting or processed."
           },
           "transcribe_with_post_process": {
             "name": "Post-Processing Hotkey",
