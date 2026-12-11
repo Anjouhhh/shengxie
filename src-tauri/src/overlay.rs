@@ -611,10 +611,14 @@ fn show_overlay_state(app_handle: &AppHandle, state: &str, owner: OverlayOwner) 
         // Decided where it is applied: a newer recording may have taken the
         // overlay over while this show was queued.
         if !owner_admitted(Some(owner)) {
+            // Set above on the chance this state was current. If nobody owns
+            // the overlay now (everything was cancelled or discarded), no
+            // session is on it.
+            if crate::actions::ui_session() == 0 {
+                OVERLAY_SESSION_SHOWING.store(false, Ordering::SeqCst);
+            }
             return;
         }
-        // Again here, in order with hides applied on this thread.
-        OVERLAY_SESSION_SHOWING.store(true, Ordering::SeqCst);
         OVERLAY_SESSION_LIVE.store(is_live_state(&state), Ordering::SeqCst);
         show_overlay_state_on_main(&handle, owner.show(&state));
     });
@@ -883,6 +887,9 @@ pub fn hide_overlay_for(app_handle: &AppHandle, owner: OverlayOwner) {
     let handle = app_handle.clone();
     let _ = app_handle.run_on_main_thread(move || {
         if owner_admitted(Some(owner)) {
+            // This session still owns the overlay, so no newer show has been
+            // requested since: nothing to overrule.
+            OVERLAY_SESSION_SHOWING.store(false, Ordering::SeqCst);
             hide_recording_overlay_on_main(&handle);
         }
     });
@@ -893,13 +900,14 @@ pub fn hide_overlay_for(app_handle: &AppHandle, owner: OverlayOwner) {
 /// there can't land after it and keep a hidden overlay on screen.
 pub fn hide_recording_overlay(app_handle: &AppHandle) {
     OVERLAY_SESSION_SHOWING.store(false, Ordering::SeqCst);
-    OVERLAY_SESSION_LIVE.store(false, Ordering::SeqCst);
     let handle = app_handle.clone();
     let _ = app_handle.run_on_main_thread(move || hide_recording_overlay_on_main(&handle));
 }
 
+/// `OVERLAY_SESSION_LIVE` is written only here and where a show is applied,
+/// both on the main thread; `OVERLAY_SESSION_SHOWING` is set by the caller
+/// that shows or hides, so the latest request wins.
 fn hide_recording_overlay_on_main(app_handle: &AppHandle) {
-    OVERLAY_SESSION_SHOWING.store(false, Ordering::SeqCst);
     OVERLAY_SESSION_LIVE.store(false, Ordering::SeqCst);
     // Always hide the overlay regardless of settings - if setting was changed while recording,
     // we still want to hide it properly
