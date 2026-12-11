@@ -89,6 +89,7 @@ const RecordingOverlay: React.FC = () => {
   // does nothing, and the backend ignores a sentence that has moved on.
   const incomingSentenceRef = useRef<number | null>(null);
   const sentenceRef = useRef<number | null>(null);
+  const overlayEventRef = useRef(0);
 
   const smoothedLevelsRef = useRef<number[]>(Array(16).fill(0));
   // Live-text scroll-back: the text region "sticks" to the newest line while the
@@ -105,9 +106,17 @@ const RecordingOverlay: React.FC = () => {
         setNotice(event.payload);
       });
 
+      const unlistenSentence = await listen<number | null>(
+        "overlay-sentence",
+        (event) => {
+          incomingSentenceRef.current = event.payload;
+        },
+      );
+
       const unlistenShow = await listen("show-overlay", async (event) => {
         const overlayState = event.payload as OverlayState;
         const sentence = incomingSentenceRef.current;
+        const shown = ++overlayEventRef.current;
         clearTimeout(fadeTimerRef.current);
         if (!isNoticeState(overlayState)) setNotice(null);
         // Reset synchronously before settings I/O. A fast microphone can emit
@@ -134,7 +143,9 @@ const RecordingOverlay: React.FC = () => {
           // Keep the previous/default placement if settings can't be read.
         }
         setState(overlayState);
-        sentenceRef.current = sentence;
+        // A newer show or a hide while the settings were read owns the
+        // button now.
+        if (shown === overlayEventRef.current) sentenceRef.current = sentence;
         if (overlayState === "streaming") {
           setPhase("listening");
           setWorkKind("transcribing");
@@ -145,14 +156,8 @@ const RecordingOverlay: React.FC = () => {
         setIsVisible(true);
       });
 
-      const unlistenSentence = await listen<number | null>(
-        "overlay-sentence",
-        (event) => {
-          incomingSentenceRef.current = event.payload;
-        },
-      );
-
       const unlistenHide = await listen("hide-overlay", () => {
+        overlayEventRef.current += 1;
         sentenceRef.current = null;
         setIsVisible(false);
         setCaptureReady(false);

@@ -34,11 +34,6 @@ pub fn press_while_busy(in_flight: usize) -> PressWhileBusy {
     }
 }
 
-/// Turn order for stopped sentences, in the order they were stopped. Each
-/// sentence is enqueued once with an id that is never reused, waits for its
-/// turn before transcribing, and is finished once its text is inserted or it
-/// ended without text. Finishing a sentence that has not had its turn yet
-/// (cancelled, failed early) just removes it.
 /// What [`DictationTurns::withdraw_waiting`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Withdrawal {
@@ -50,6 +45,11 @@ pub enum Withdrawal {
     Gone,
 }
 
+/// Turn order for stopped sentences, in the order they were stopped. Each
+/// sentence is enqueued once with an id that is never reused, waits for its
+/// turn before transcribing, and is finished once its text is inserted or it
+/// ended without text. Finishing a sentence that has not had its turn yet
+/// (cancelled, failed early) just removes it.
 pub struct DictationTurns {
     queue: Mutex<VecDeque<u64>>,
     changed: Condvar,

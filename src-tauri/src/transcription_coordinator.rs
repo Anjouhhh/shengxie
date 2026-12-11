@@ -667,7 +667,6 @@ impl TranscriptionCoordinator {
                 let mut state = CoordinatorState::new();
 
                 loop {
-                    crate::overlay::set_overlay_sentence(state.ui_owner);
                     let cmd = if let Some(deadline) = state.grace_deadline() {
                         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                             Ok(cmd) => cmd,
@@ -734,7 +733,6 @@ impl TranscriptionCoordinator {
                     if !was_locked && state.is_recording_locked() {
                         emit_recording_phase(&app, RecordingPhase::Locked);
                     }
-                    crate::overlay::set_overlay_sentence(state.ui_owner);
                 }
                 debug!("Transcription coordinator exited");
             }));
@@ -965,6 +963,7 @@ fn apply_cancel(app: &AppHandle, state: &mut CoordinatorState, scope: CancelScop
     let still_processing = state.stage == Stage::Processing;
     let mut restored = None;
     let mut handed_back = scope == CancelScope::QueuedRecording;
+    let mut nothing = false;
     // Do not let UI cleanup panics kill the coordinator.
     if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match scope {
         CancelScope::QueuedSentence(ticket) => {
@@ -984,7 +983,7 @@ fn apply_cancel(app: &AppHandle, state: &mut CoordinatorState, scope: CancelScop
                     crate::utils::cancel_all_dictation_work(app);
                 }
                 // It has already ended by itself: nothing to cancel.
-                Withdrawal::Gone => {}
+                Withdrawal::Gone => nothing = true,
             }
         }
         CancelScope::QueuedRecording => {
@@ -1006,7 +1005,7 @@ fn apply_cancel(app: &AppHandle, state: &mut CoordinatorState, scope: CancelScop
     if handed_back {
         state.hand_back_ui(restored);
     }
-    if was_busy {
+    if was_busy && !nothing {
         emit_recording_phase(app, RecordingPhase::Cancelled);
     }
 }
@@ -1018,13 +1017,13 @@ fn run_effect(app: &AppHandle, state: &mut CoordinatorState, effect: Effect) {
             hotkey_string,
         } => {
             // The overlay this start shows is the new take's.
-            crate::overlay::set_overlay_sentence(state.recording_ticket);
+            crate::actions::announce_take(state.recording_ticket);
             let started = start(app, &binding_id, &hotkey_string, state.queued_recording);
+            crate::actions::announce_take(None);
             state.on_start_result(&binding_id, started);
             if !started {
                 // A start can fail before or after taking the overlay over.
                 state.hand_back_ui(crate::actions::sentence_owning_ui());
-                crate::overlay::set_overlay_sentence(state.ui_owner);
             }
             if started {
                 emit_recording_phase(app, RecordingPhase::Started);

@@ -35,12 +35,13 @@ fn withdrawn() -> std::sync::MutexGuard<'static, Vec<u64>> {
 /// finish to the coordinator. A sentence whose turn has already come, or
 /// that has ended, is left alone; the result says which.
 pub fn withdraw(ticket: u64) -> Withdrawal {
-    // Marked first: once out of line its pipeline may end (and unmark it)
-    // right away.
-    withdrawn().push(ticket);
+    // Held across the withdrawal: once out of line its pipeline may end and
+    // unmark it, which then waits for the mark to be in place. A sentence
+    // that is not withdrawn is never marked, even briefly.
+    let mut marks = withdrawn();
     let result = TURNS.withdraw_waiting(ticket);
-    if result != Withdrawal::Withdrawn {
-        withdrawn().retain(|&t| t != ticket);
+    if result == Withdrawal::Withdrawn {
+        marks.push(ticket);
     }
     result
 }

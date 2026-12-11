@@ -526,15 +526,6 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
     }
 }
 
-/// The dictation sentence the overlay's cancel button names (0: none). Set
-/// by the coordinator before the overlay is shown for a sentence, and sent
-/// with every `show-overlay` so the button always names what is on screen.
-static OVERLAY_SENTENCE: AtomicU64 = AtomicU64::new(0);
-
-pub fn set_overlay_sentence(sentence: Option<u64>) {
-    OVERLAY_SENTENCE.store(sentence.unwrap_or(0), Ordering::SeqCst);
-}
-
 fn show_overlay_state(app_handle: &AppHandle, state: &str) {
     // Whether the overlay shows at all is governed by overlay_style; position
     // only chooses Top vs Bottom placement. Checked here (off the main thread)
@@ -556,13 +547,15 @@ fn show_overlay_state(app_handle: &AppHandle, state: &str) {
     // inline when already on the main thread, so this never deadlocks.
     let handle = app_handle.clone();
     let state = state.to_string();
-    // Read now, on the caller's thread: the show below is queued.
-    let sentence = OVERLAY_SENTENCE.load(Ordering::SeqCst);
+    // The sentence whose overlay this is, read now on the caller's thread
+    // (the show below is queued). Sent with it, so the cancel button always
+    // names what is on screen.
+    let sentence = crate::actions::sentence_showing();
     let _ = app_handle
         .run_on_main_thread(move || show_overlay_state_on_main(&handle, &state, sentence));
 }
 
-fn show_overlay_state_on_main(app_handle: &AppHandle, state: &str, sentence: u64) {
+fn show_overlay_state_on_main(app_handle: &AppHandle, state: &str, sentence: Option<u64>) {
     // Size the overlay for this state (compact vs. streaming), then position it.
     let (width, height) = overlay_dimensions(state);
     if let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") {
@@ -646,7 +639,7 @@ fn show_overlay_state_on_main(app_handle: &AppHandle, state: &str, sentence: u64
 
         // Right before the state it belongs to, on the same window: the
         // overlay adopts it when it renders that state.
-        let _ = overlay_window.emit("overlay-sentence", (sentence != 0).then_some(sentence));
+        let _ = overlay_window.emit("overlay-sentence", sentence);
         let _ = overlay_window.emit("show-overlay", state);
     }
 }
@@ -701,7 +694,7 @@ pub fn show_overlay_notice(app_handle: &AppHandle, notice: &Notice) {
     let state = notice_state(OVERLAY_SESSION_LIVE.load(Ordering::SeqCst));
     let handle = app_handle.clone();
     let notice = notice.clone();
-    let sentence = OVERLAY_SENTENCE.load(Ordering::SeqCst);
+    let sentence = crate::actions::sentence_showing();
     // On the main thread for the same reason as show_overlay_state.
     let _ = app_handle.run_on_main_thread(move || {
         let _ = handle.emit_to("recording_overlay", "overlay-notice", notice);

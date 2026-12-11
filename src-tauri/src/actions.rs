@@ -187,14 +187,33 @@ pub fn restore_sentence_ui(app: &AppHandle, ticket: u64) -> bool {
         return false;
     };
     sentence.restored = true;
+    UI_TICKET.store(ticket, Ordering::SeqCst);
     UI_SESSION.store(sentence.session, Ordering::SeqCst);
-    crate::overlay::set_overlay_sentence(Some(ticket));
     set_tray_state(app, TrayIconState::Transcribing);
     match sentence.phase {
         UiPhase::Transcribing => show_transcribing_overlay(app),
         UiPhase::Processing => show_processing_overlay(app),
     }
     true
+}
+
+/// The coordinator's ticket for the take it is about to start (0: none);
+/// taken by that start. Both run on the coordinator thread.
+static NEXT_TAKE: AtomicU64 = AtomicU64::new(0);
+/// The ticket of the sentence in [`UI_SESSION`] (0: none). Written just
+/// before `UI_SESSION`, by the same writers.
+static UI_TICKET: AtomicU64 = AtomicU64::new(0);
+
+/// Names the take the next start records, for its overlay.
+pub fn announce_take(ticket: Option<u64>) {
+    NEXT_TAKE.store(ticket.unwrap_or(0), Ordering::SeqCst);
+}
+
+/// The sentence whose overlay and tray are showing (the take being recorded
+/// or a stopped sentence handed them back). The overlay's cancel button names
+/// it. Takes no lock: it is read while showing the overlay.
+pub fn sentence_showing() -> Option<u64> {
+    Some(UI_TICKET.load(Ordering::SeqCst)).filter(|&ticket| ticket != 0)
 }
 
 /// The stopped sentence that owns the overlay and tray, if any.
@@ -759,6 +778,7 @@ impl ShortcutAction for TranscribeAction {
 
         let binding_id = binding_id.to_string();
         let session = RECORDING_SESSION.fetch_add(1, Ordering::SeqCst) + 1;
+        UI_TICKET.store(NEXT_TAKE.swap(0, Ordering::SeqCst), Ordering::SeqCst);
         UI_SESSION.store(session, Ordering::SeqCst);
         let tray_started = Instant::now();
         set_tray_state(app, TrayIconState::Recording);
