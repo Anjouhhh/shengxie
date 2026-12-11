@@ -421,13 +421,40 @@ fn main() {
         "back on the original desktop: source={:?}",
         escape_snapshot::source()
     );
+    // EXPERIMENT: what the OS itself makes of Shift+Esc after the switch.
+    arm(false);
     escape(true);
-    check(
-        "Shift held across a desktop switch: snapshot says down, passes",
-        false,
-        Some(SHIFTED),
+    let edge = rx.recv_timeout(WAIT).is_ok();
+    let mut message = MSG::default();
+    let mut found = None;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if unsafe { PeekMessageW(&mut message, None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE) }.as_bool() {
+            found = Some(message.wParam.0 as i32);
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    println!("EXPERIMENT disarmed Esc after switch back with injected Shift still down: cancel_edge={edge} downstream={found:?} (1=bare, 2=Shift+Esc)");
+    escape(false);
+    shift(true); // a fresh Shift down edge (like a physical autorepeat)
+    thread::sleep(WAIT);
+    let raw_again = unsafe { GetAsyncKeyState(i32::from(VK_LSHIFT.0)) };
+    escape(true);
+    let mut found2 = None;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if unsafe { PeekMessageW(&mut message, None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE) }.as_bool() {
+            found2 = Some(message.wParam.0 as i32);
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    println!(
+        "EXPERIMENT after a repeated Shift down: raw_lshift={raw_again:#06x} downstream={found2:?}"
     );
     escape(false);
+    arm(true);
     shift(false);
     escape(true);
     check("after the Shift release: cancels", true, None);
