@@ -907,7 +907,7 @@ enum CancelSource {
     Explicit,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CancelScope {
     QueuedRecording,
     /// A stopped sentence waiting behind an earlier one, withdrawn alone.

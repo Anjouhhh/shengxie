@@ -153,7 +153,7 @@ struct UiSentence {
 /// Stopped sentences that have not reached their final UI step yet. Handing
 /// the UI back and a sentence's final step take this lock, so a sentence that
 /// has ended is never shown again.
-static UI_SENTENCES: Mutex<Vec<UiSentence>> = Mutex::new(Vec::new());
+static UI_SENTENCES: std::sync::Mutex<Vec<UiSentence>> = std::sync::Mutex::new(Vec::new());
 
 fn ui_sentences() -> std::sync::MutexGuard<'static, Vec<UiSentence>> {
     UI_SENTENCES
