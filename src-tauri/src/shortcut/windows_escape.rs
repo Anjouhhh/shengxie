@@ -40,6 +40,7 @@ struct Context {
     armed: Arc<AtomicBool>,
     requested: &'static AtomicBool,
     veto: &'static AtomicBool,
+    vetoed: bool,
     state: EscapeState,
     on_press: Box<dyn Fn() + Send>,
 }
@@ -50,13 +51,14 @@ thread_local! {
 
 #[derive(Clone, Copy)]
 enum Signal {
-    /// Observation stops (lock, logoff, disconnect, suspend).
+    /// Observation stops now (lock, logoff, disconnect, suspend).
     Away,
-    /// The session or machine comes back; any interruption may have been
-    /// missed, so forget, then resync if this thread can observe.
+    /// Observation was (or may have been) interrupted and is reported late:
+    /// an unlock/resume/connect, any desktop switch, or a foreground window
+    /// this process could not observe. Resync if observable now.
     Return,
-    /// Desktop or foreground changed: interrupt on positive evidence, resync
-    /// if interrupted and observable again, otherwise leave state alone.
+    /// The foreground changed to an observable window: interrupt on positive
+    /// evidence, resync if an interruption is still unresolved.
     Recheck,
 }
 
@@ -67,24 +69,24 @@ fn on_signal(signal: Signal) {
             return;
         };
         let state = &mut context.state;
-        match signal {
-            Signal::Away => {
-                state.interrupt();
-                return;
-            }
-            Signal::Return => state.interrupt(),
-            Signal::Recheck => {}
+        if let Signal::Away = signal {
+            state.interrupt();
+            return;
         }
         match escape_snapshot::source() {
+            // Away right now: releases will be lost, nothing seen is evidence.
             Source::Interrupted => state.interrupt(),
-            Source::Valid(_) if state.needs_resync() => {
-                // Read once per interruption; a failed read stays unknown
-                // until the next notification.
-                if let Some(snapshot) = escape_snapshot::snapshot(snapshot_keys()) {
-                    state.resync(snapshot);
+            source => {
+                if let Signal::Return = signal {
+                    state.suspect();
+                }
+                if matches!(source, Source::Valid(_)) && state.needs_resync() {
+                    // A failed read stays unknown until the next notification.
+                    if let Some(snapshot) = escape_snapshot::snapshot(snapshot_keys()) {
+                        state.resync(snapshot);
+                    }
                 }
             }
-            Source::Valid(_) | Source::Undetermined => {}
         }
     });
 }
@@ -98,12 +100,20 @@ unsafe extern "system" fn keyboard_hook(code: i32, message: WPARAM, value: LPARA
             let Some(context) = context.as_mut() else {
                 return false;
             };
+            let veto = context.veto.load(Ordering::SeqCst);
+            if context.vetoed && !veto {
+                // While vetoed, handy-keys may have swallowed modifier edges
+                // that are still held, and they read as up in the async
+                // state too: nothing is known until the next verified resync.
+                context.state.interrupt();
+            }
+            context.vetoed = veto;
             let decision = context.state.observe(
                 key.vkCode,
                 key.flags.contains(LLKHF_UP),
                 key.flags.contains(LLKHF_ALTDOWN),
                 context.armed.load(Ordering::SeqCst) && context.requested.load(Ordering::SeqCst),
-                context.veto.load(Ordering::SeqCst),
+                veto,
             );
             if decision.notify {
                 // The only production callback sends a coordinator message;
@@ -148,14 +158,23 @@ unsafe extern "system" fn watcher_proc(
 
 unsafe extern "system" fn win_event(
     _hook: HWINEVENTHOOK,
-    _event: u32,
-    _hwnd: HWND,
+    event: u32,
+    hwnd: HWND,
     _object: i32,
     _child: i32,
     _thread: u32,
     _time: u32,
 ) {
-    on_signal(Signal::Recheck);
+    // Events are queued: by now the desktop or foreground may have changed
+    // back, so judge the event itself, not only the current state.
+    let signal = if event == EVENT_SYSTEM_DESKTOPSWITCH
+        || (!hwnd.is_invalid() && !escape_snapshot::observable(hwnd))
+    {
+        Signal::Return
+    } else {
+        Signal::Recheck
+    };
+    on_signal(signal);
 }
 
 /// Hidden top-level window: receives session changes and, unlike a
@@ -185,9 +204,10 @@ unsafe fn create_watcher(module: HINSTANCE) -> Option<HWND> {
             None,
         )
         .ok()?;
-        // Without session notifications, desktop-switch events still mark the
-        // lock screen as an interruption.
-        let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+        if WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION).is_err() {
+            let _ = DestroyWindow(hwnd);
+            return None;
+        }
         Some(hwnd)
     }
 }
@@ -220,6 +240,7 @@ impl WindowsEscape {
                         armed: worker_armed,
                         requested,
                         veto,
+                        vetoed: false,
                         state: EscapeState::default(),
                         on_press: Box::new(on_press),
                     });
@@ -257,10 +278,23 @@ impl WindowsEscape {
                                 WINEVENT_OUTOFCONTEXT,
                             )
                         });
-                    // Observation begins here: resolve the initial unknown
-                    // state once, like a return from an interruption.
-                    on_signal(Signal::Return);
-                    if ready.send(Ok(GetCurrentThreadId())).is_ok() {
+                    // Without every boundary monitor an interruption could go
+                    // unseen: refuse to start, so Escape is never claimed and
+                    // the visible cancel actions remain.
+                    let monitored =
+                        watcher.is_some() && events.iter().all(|event| !event.is_invalid());
+                    if monitored {
+                        // Observation begins here: resolve the initial unknown
+                        // state once, like a return from an interruption.
+                        on_signal(Signal::Return);
+                    }
+                    let started = if monitored {
+                        ready.send(Ok(GetCurrentThreadId())).is_ok()
+                    } else {
+                        let _ = ready.send(Err("Escape boundary monitors unavailable".into()));
+                        false
+                    };
+                    if started {
                         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
                             let _ = TranslateMessage(&message);
                             DispatchMessageW(&message);

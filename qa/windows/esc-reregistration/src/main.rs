@@ -26,8 +26,9 @@ fn main() {
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::System::StationsAndDesktops::{
-        CloseDesktop, CreateDesktopW, OpenInputDesktop, SwitchDesktop, DESKTOP_CONTROL_FLAGS,
-        DESKTOP_SWITCHDESKTOP,
+        CloseDesktop, CreateDesktopExW, OpenInputDesktop, SetThreadDesktop, SwitchDesktop,
+        DESKTOP_CONTROL_FLAGS, DESKTOP_CREATEWINDOW, DESKTOP_HOOKCONTROL, DESKTOP_JOURNALRECORD,
+        DESKTOP_READOBJECTS, DESKTOP_SWITCHDESKTOP, HDESK,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         keybd_event, GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
@@ -235,8 +236,18 @@ fn main() {
     check("veto: armed bare Escape passes through", false, Some(BARE));
     escape(false);
     VETO.store(false, Ordering::SeqCst);
+    // handy-keys may have swallowed modifiers that are still held: after the
+    // veto lifts nothing is known until a verified resync.
     escape(true);
-    check("veto lifted: bare Escape cancels", true, None);
+    check(
+        "veto lifted: unknown until resync, passes",
+        false,
+        Some(BARE),
+    );
+    escape(false);
+    notify(WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK);
+    escape(true);
+    check("after a verified resync: bare Escape cancels", true, None);
     escape(false);
     thread::sleep(WAIT);
 
@@ -324,20 +335,66 @@ fn main() {
     let original =
         unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_SWITCHDESKTOP) }
             .expect("open the current input desktop");
+    // A small heap: hosted runners refuse a default-sized second desktop
+    // (CreateDesktopW: 0x80070008, run 48688879608).
     let other = unsafe {
-        CreateDesktopW(
+        CreateDesktopExW(
             w!("ShengxieEscapeProbe"),
             PCWSTR::null(),
             None,
             DESKTOP_CONTROL_FLAGS(0),
-            DESKTOP_SWITCHDESKTOP.0,
+            DESKTOP_READOBJECTS.0
+                | DESKTOP_CREATEWINDOW.0
+                | DESKTOP_HOOKCONTROL.0
+                | DESKTOP_JOURNALRECORD.0
+                | DESKTOP_SWITCHDESKTOP.0,
+            None,
+            256,
             None,
         )
     }
     .expect("create a second desktop");
+
+    // A thread attached to a desktop that does not take input: the adapter
+    // must refuse to read, and a raw read shows why (Shift held, reads 0).
+    shift(true);
+    thread::sleep(WAIT);
+    let other_handle = other.0 as usize;
+    let (source_off, read_off, raw_off, refused) = thread::spawn(move || {
+        unsafe { SetThreadDesktop(HDESK(other_handle as _)) }.expect("attach to second desktop");
+        let source = escape_snapshot::source();
+        let read = escape_snapshot::snapshot(escape_state::snapshot_keys());
+        // Test-only raw read (outside the app tree, not under the guard).
+        let raw = unsafe { GetAsyncKeyState(i32::from(VK_LSHIFT.0)) };
+        let refused = source == escape_snapshot::Source::Interrupted && read.is_none();
+        (format!("{source:?}"), format!("{read:?}"), raw, refused)
+    })
+    .join()
+    .expect("off-desktop thread");
+    let raw_here = unsafe { GetAsyncKeyState(i32::from(VK_LSHIFT.0)) };
+    println!(
+        "off-input-desktop thread: source={source_off:?} snapshot={read_off:?} raw_lshift={raw_off:#06x}; input-desktop thread raw_lshift={raw_here:#06x}"
+    );
+    assert!(
+        refused,
+        "a non-input desktop is detected and its read refused"
+    );
+    shift(false);
+    thread::sleep(WAIT);
+
     // Shift is held across the switch; nothing is injected while away.
     shift(true);
     thread::sleep(WAIT);
+    // Never strand the runner on the probe desktop, even if an assert fails.
+    struct SwitchBack(usize);
+    impl Drop for SwitchBack {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = SwitchDesktop(HDESK(self.0 as _));
+            }
+        }
+    }
+    let _switch_back = SwitchBack(original.0 as usize);
     unsafe { SwitchDesktop(other) }.expect("switch to the second desktop");
     thread::sleep(Duration::from_millis(500));
     let away = escape_snapshot::source();
@@ -356,6 +413,10 @@ fn main() {
     assert_eq!(read_away, None, "a read that may have failed is refused");
     unsafe { SwitchDesktop(original) }.expect("switch back");
     thread::sleep(Duration::from_millis(500));
+    let raw_back = unsafe { GetAsyncKeyState(i32::from(VK_LSHIFT.0)) };
+    println!(
+        "back on the original desktop: raw_lshift={raw_back:#06x} (injected Shift never released)"
+    );
     println!(
         "back on the original desktop: source={:?}",
         escape_snapshot::source()

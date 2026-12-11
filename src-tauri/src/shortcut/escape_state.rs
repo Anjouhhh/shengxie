@@ -105,13 +105,30 @@ impl EscapeState {
         self.interrupted
     }
 
-    /// Observation may have stopped: forget everything. Called for a lock,
-    /// sleep, disconnect, another input desktop or an elevated foreground.
+    /// Observation stops now (lock, suspend, disconnect, another input
+    /// desktop, an unobservable foreground): every key becomes unknown and
+    /// releases are expected to be lost, so earlier state is not evidence.
     pub(super) fn interrupt(&mut self) {
         self.interrupted = true;
         self.claimed = false;
         for slot in &mut self.keys {
             *slot = Slot::default();
+        }
+    }
+
+    /// An interruption is reported only after observation is back (a late
+    /// desktop-switch event, an unlock without a seen lock). Keys become
+    /// unknown, but what this hook last saw stays evidence: a snapshot that
+    /// disagrees with it cannot be ordered against it and leaves the key
+    /// unknown. Already interrupted: keep the evidence gathered so far.
+    pub(super) fn suspect(&mut self) {
+        if self.interrupted {
+            return;
+        }
+        self.interrupted = true;
+        self.claimed = false;
+        for slot in &mut self.keys {
+            slot.edge_while_interrupted = slot.state.take();
         }
     }
 
@@ -469,6 +486,37 @@ mod tests {
         esc(&mut state, false, true);
         key(&mut state, 0x10, false, true);
         assert_eq!(esc(&mut state, true, true), CLAIM);
+    }
+
+    /// agy 7fe1337 #3: a late return report must not turn the last seen
+    /// edge into a blind snapshot (async state lags the hook chain).
+    #[test]
+    fn late_return_report_keeps_seen_edges_as_evidence() {
+        let mut state = synced();
+        key(&mut state, LSHIFT, true, true);
+        state.suspect();
+        state.resync(all_up()); // stale: Shift's down not yet in async state
+        assert_eq!(state.key(LSHIFT), KeyState::Unknown);
+        assert_eq!(esc(&mut state, true, true), PASS);
+        esc(&mut state, false, true);
+        key(&mut state, LSHIFT, false, true);
+        assert_eq!(esc(&mut state, true, true), CLAIM);
+        // Agreeing evidence resolves normally.
+        esc(&mut state, false, true);
+        state.suspect();
+        state.resync(all_up());
+        assert_eq!(esc(&mut state, true, true), CLAIM);
+    }
+
+    /// Evidence gathered during an interruption survives a later report.
+    #[test]
+    fn suspect_while_interrupted_keeps_evidence() {
+        let mut state = synced();
+        state.interrupt();
+        key(&mut state, LSHIFT, true, true);
+        state.suspect();
+        state.resync(all_up());
+        assert_eq!(state.key(LSHIFT), KeyState::Unknown);
     }
 
     #[test]

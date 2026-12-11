@@ -42,11 +42,14 @@ jobs:
           no_matches '"(SenseVoiceSmall|Fun-ASR-Nano-2512|Qwen3-ASR-0\.6B)"' -- src-tauri/src crates src \
             ':(exclude,glob)**/catalog/*.json' ':(exclude,glob)**/tests/fixtures/*.json'
           # async_key_state_not_used: the Escape boundary snapshot adapter is the
-          # only exception, with exactly one call site.
+          # only exception: exactly its plain import and one direct call (no
+          # alias, function pointer or second read).
           snapshot=src-tauri/src/shortcut/escape_snapshot.rs
           async_reads_contained() {
             no_matches 'GetAsyncKeyState' -- src-tauri/src crates ":(exclude)$snapshot" &&
-              [[ "$(git grep -c 'GetAsyncKeyState(' -- "$snapshot")" == "$snapshot:1" ]]
+              [[ "$(git grep -ho 'GetAsyncKeyState' -- "$snapshot" | wc -l)" == 2 ]] &&
+              [[ "$(git grep -hc '^use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;$' -- "$snapshot")" == 1 ]] &&
+              [[ "$(git grep -ho 'GetAsyncKeyState(vk as i32)' -- "$snapshot" | wc -l)" == 1 ]]
           }
           async_reads_contained
           # Counterexamples: the same check must reject a read anywhere else
@@ -59,6 +62,13 @@ jobs:
             fi
             git checkout -- "$target"
           done
+          # An aliased import must be rejected too.
+          sed -i 's/KeyboardAndMouse::GetAsyncKeyState;/KeyboardAndMouse::GetAsyncKeyState as read;/' "$snapshot"
+          if async_reads_contained; then
+            echo "guard accepted an aliased async key read" >&2
+            exit 1
+          fi
+          git checkout -- "$snapshot"
           async_reads_contained
 
       - name: Test pure Rust policies

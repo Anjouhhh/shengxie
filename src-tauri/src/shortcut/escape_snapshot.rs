@@ -3,8 +3,8 @@
 //!
 //! It is called from the Escape hook thread when observation resumes after an
 //! interruption, never when recording starts, never from an Escape callback
-//! and never on a timer. A zero from `GetAsyncKeyState` means "up" only when
-//! the call could have succeeded: the documented failure causes (another input
+//! and never on a timer. A zero from the async read means "up" only when the
+//! call could have succeeded: the documented failure causes (another input
 //! desktop, UIPI against the foreground, no hook/journal access to the input
 //! desktop) are each checked before and after the read, against the same
 //! foreground window. Keys swallowed by another hook also read as up; the
@@ -14,7 +14,7 @@ use super::escape_state::SNAPSHOT_KEYS;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
-    TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    TokenUIAccess, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
 };
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop,
@@ -87,39 +87,51 @@ fn input_desktop_is_ours() -> bool {
     }
 }
 
-fn integrity_of(process: HANDLE) -> Option<u32> {
+/// UIPI rank of a process: (integrity RID, UIAccess). `None` when the token
+/// cannot be read, which callers treat as unobservable.
+fn rank_of(process: HANDLE) -> Option<(u32, bool)> {
     let mut token = HANDLE::default();
     unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.ok()?;
-    let mut buffer = [0u64; 16];
-    let mut needed = 0u32;
-    let read = unsafe {
-        GetTokenInformation(
-            token,
-            TokenIntegrityLevel,
-            Some(buffer.as_mut_ptr().cast()),
-            std::mem::size_of_val(&buffer) as u32,
-            &mut needed,
-        )
+    let read = |class: TOKEN_INFORMATION_CLASS, buffer: &mut [u64; 16]| {
+        let mut needed = 0u32;
+        unsafe {
+            GetTokenInformation(
+                token,
+                class,
+                Some(buffer.as_mut_ptr().cast()),
+                std::mem::size_of_val(buffer) as u32,
+                &mut needed,
+            )
+        }
+        .is_ok()
     };
-    let level = read.ok().map(|()| unsafe {
-        let label = &*(buffer.as_ptr() as *const TOKEN_MANDATORY_LABEL);
-        let sid = label.Label.Sid;
-        let count = *GetSidSubAuthorityCount(sid);
-        *GetSidSubAuthority(sid, u32::from(count).saturating_sub(1))
-    });
+    let mut buffer = [0u64; 16];
+    let integrity = read(TokenIntegrityLevel, &mut buffer)
+        .then(|| unsafe {
+            let label = &*(buffer.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+            let sid = label.Label.Sid;
+            let count = *GetSidSubAuthorityCount(sid);
+            (count > 0).then(|| *GetSidSubAuthority(sid, u32::from(count) - 1))
+        })
+        .flatten();
+    let mut buffer = [0u64; 16];
+    let ui_access = read(TokenUIAccess, &mut buffer).then(|| buffer[0] as u32 != 0);
     unsafe {
         let _ = CloseHandle(token);
     }
-    level
+    Some((integrity?, ui_access?))
 }
 
-fn foreground_observable(foreground: HWND) -> bool {
+/// Whether UIPI lets this process observe input while `window` is in the
+/// foreground: its process is at most our integrity level and, unless we
+/// have UIAccess ourselves, does not have UIAccess.
+pub(super) fn observable(window: HWND) -> bool {
     let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(foreground, Some(&mut pid)) };
+    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
     if pid == 0 {
         return false;
     }
-    let Some(ours) = integrity_of(unsafe { GetCurrentProcess() }) else {
+    let Some((ours, our_ui_access)) = rank_of(unsafe { GetCurrentProcess() }) else {
         return false;
     };
     let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
@@ -128,11 +140,13 @@ fn foreground_observable(foreground: HWND) -> bool {
     };
     // A token we cannot open (elevated, protected, system) is treated as
     // unobservable: no evidence that UIPI lets us see it.
-    let theirs = integrity_of(process);
+    let theirs = rank_of(process);
     unsafe {
         let _ = CloseHandle(process);
     }
-    theirs.is_some_and(|theirs| theirs <= ours)
+    theirs.is_some_and(|(theirs, their_ui_access)| {
+        theirs <= ours && (our_ui_access || !their_ui_access)
+    })
 }
 
 pub(super) fn source() -> Source {
@@ -143,7 +157,7 @@ pub(super) fn source() -> Source {
     if foreground.is_invalid() {
         return Source::Undetermined;
     }
-    if foreground_observable(foreground) {
+    if observable(foreground) {
         Source::Valid(foreground)
     } else {
         Source::Interrupted
