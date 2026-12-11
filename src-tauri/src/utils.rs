@@ -226,7 +226,11 @@ pub fn cancel_current_operation(app: &AppHandle) {
 }
 
 /// Discard a recording without touching the decoder or an earlier sentence.
-pub fn discard_queued_recording(app: &AppHandle, still_processing: bool) {
+pub fn discard_queued_recording(
+    app: &AppHandle,
+    still_processing: bool,
+    survivor: Option<u64>,
+) -> Option<u64> {
     app.state::<Arc<AudioRecordingManager>>()
         .discard_current_recording();
     if !still_processing {
@@ -235,10 +239,15 @@ pub fn discard_queued_recording(app: &AppHandle, still_processing: bool) {
         app.state::<Arc<TranscriptionManager>>()
             .maybe_unload_immediately("discarded queued recording");
     }
-    hide_recording_overlay(app);
-    // The overlay and tray belonged to the discarded take; the earlier
-    // pipeline has already lost UI ownership and does not reclaim it.
-    set_tray_state(app, crate::tray::TrayIconState::Idle);
+    // The overlay and tray belonged to the discarded take. The earlier
+    // sentence gets them back while it still runs (with its own cancel
+    // button); one that has already ended is not shown again.
+    let restored = survivor.filter(|&ticket| crate::actions::restore_sentence_ui(app, ticket));
+    if restored.is_none() {
+        hide_recording_overlay(app);
+        set_tray_state(app, crate::tray::TrayIconState::Idle);
+    }
+    restored
 }
 
 /// Cancel all work immediately, without sending a command back to the coordinator.

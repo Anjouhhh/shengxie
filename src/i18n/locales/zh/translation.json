@@ -6,7 +6,7 @@
     "unloadModel": "卸载模型",
     "model": "模型",
     "quit": "退出",
-    "cancel": "取消",
+    "cancel": "全部取消",
     "secureInputWarning": "⚠ 快捷键被 Secure Input 阻止",
     "language": "语言",
     "autoLanguage": "自动",
@@ -352,7 +352,7 @@
           },
           "cancel": {
             "name": "取消快捷键",
-            "description": "用于取消当前录制的键盘快捷键。"
+            "description": "用于取消当前录制的快捷键。在 Windows 上，如果转录快捷键只有修饰键（例如默认的右 Alt），按 Esc 不会取消，Esc 会照常交给当前程序；其他快捷键下，Esc 也只在能确认是单独按下时才取消。也可以点浮窗上的 ×（只取消浮窗正在显示的这一句，浮窗关闭时没有）或托盘的「全部取消」。"
           },
           "transcribe_with_post_process": {
             "name": "后处理快捷键",
@@ -991,7 +991,8 @@
   "overlay": {
     "transcribing": "正在转录...",
     "processing": "处理中...",
-    "loadingModel": "正在加载模型..."
+    "loadingModel": "正在加载模型...",
+    "cancelSentence": "取消这一句"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} 可能正在阻止 1 个快捷键",

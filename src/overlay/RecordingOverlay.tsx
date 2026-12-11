@@ -83,6 +83,10 @@ const RecordingOverlay: React.FC = () => {
   const [noticeWidth, setNoticeWidth] = useState<number>();
   const noticeProbeRef = useRef<HTMLSpanElement>(null);
   const fadeTimerRef = useRef<ReturnType<typeof setTimeout>>();
+  // The sentence this overlay shows, as named by the backend. The cancel
+  // button cancels only that sentence; without one it does nothing, so a
+  // click that lands as the overlay changes hands cannot reach another.
+  const sentenceRef = useRef<number | null>(null);
 
   const smoothedLevelsRef = useRef<number[]>(Array(16).fill(0));
   // Live-text scroll-back: the text region "sticks" to the newest line while the
@@ -137,7 +141,15 @@ const RecordingOverlay: React.FC = () => {
         setIsVisible(true);
       });
 
+      const unlistenSentence = await listen<number | null>(
+        "overlay-sentence",
+        (event) => {
+          sentenceRef.current = event.payload;
+        },
+      );
+
       const unlistenHide = await listen("hide-overlay", () => {
+        sentenceRef.current = null;
         setIsVisible(false);
         setCaptureReady(false);
         // A notice keeps rendering while it fades. Dropping the transcript here
@@ -206,6 +218,7 @@ const RecordingOverlay: React.FC = () => {
       return () => {
         unlistenNotice();
         unlistenShow();
+        unlistenSentence();
         unlistenHide();
         unlistenReady();
         unlistenLevel();
@@ -296,8 +309,12 @@ const RecordingOverlay: React.FC = () => {
   const cancelBtn = (
     <button
       className="sx"
-      aria-label={t("tray.cancel")}
-      onClick={() => commands.cancelOperation()}
+      aria-label={t("overlay.cancelSentence")}
+      title={t("overlay.cancelSentence")}
+      onClick={() => {
+        const sentence = sentenceRef.current;
+        if (sentence !== null) commands.cancelSentence(sentence);
+      }}
     >
       <svg viewBox="0 0 16 16" aria-hidden="true">
         <path

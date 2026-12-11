@@ -579,6 +579,13 @@ async isNoTrayFlagSet() : Promise<boolean> {
 async cancelOperation() : Promise<void> {
     await TAURI_INVOKE("cancel_operation");
 },
+/**
+ * The overlay's "cancel this sentence" button. `sentence` is the ID the
+ * overlay was given for what it shows; a stale ID cancels nothing.
+ */
+async cancelSentence(sentence: number) : Promise<void> {
+    await TAURI_INVOKE("cancel_sentence", { sentence });
+},
 async isPortable() : Promise<boolean> {
     return await TAURI_INVOKE("is_portable");
 },

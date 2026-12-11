@@ -6,7 +6,7 @@
     "unloadModel": "Unload Model",
     "model": "Model",
     "quit": "Quit",
-    "cancel": "Cancel",
+    "cancel": "Cancel all",
     "secureInputWarning": "⚠ Shortcuts blocked by Secure Input",
     "language": "Language",
     "autoLanguage": "Auto",
@@ -352,7 +352,7 @@
           },
           "cancel": {
             "name": "Cancel Shortcut",
-            "description": "The keyboard shortcut to cancel the current recording."
+            "description": "The keyboard shortcut to cancel the current recording. On Windows, while the transcribe shortcut is modifier keys only (such as the default Right Alt), Escape does not cancel and goes to the app you are using; with other shortcuts, Escape cancels only when it is clearly pressed on its own. You can also use × on the overlay (cancels only the sentence it shows; not available with the overlay off) or \"Cancel all\" in the tray."
           },
           "transcribe_with_post_process": {
             "name": "Post-Processing Hotkey",
@@ -991,7 +991,8 @@
   "overlay": {
     "transcribing": "Transcribing...",
     "processing": "Processing...",
-    "loadingModel": "Loading model..."
+    "loadingModel": "Loading model...",
+    "cancelSentence": "Cancel this sentence"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} may be blocking 1 shortcut",

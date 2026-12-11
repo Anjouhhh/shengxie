@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_specta::Event;
 
 const DEBOUNCE: Duration = Duration::from_millis(30);
@@ -151,6 +151,11 @@ enum Command {
     ProcessingFinished {
         ticket: u64,
     },
+    /// The overlay's "cancel this sentence" button, naming the sentence the
+    /// overlay showed when it was clicked.
+    CancelSentence {
+        sentence: u64,
+    },
 }
 
 /// Decide whether a key-up should be deferred (so auto-repeat can cancel it)
@@ -220,6 +225,16 @@ struct CoordinatorState {
     /// The next ticket. Never reused, also across a panic reset, so a late
     /// finish from before the reset can't be taken for a newer sentence.
     next_ticket: u64,
+    /// Ticket reserved for the take being recorded, from its start. It names
+    /// the sentence on the overlay before it stops and keeps naming it after.
+    recording_ticket: Option<u64>,
+    /// The sentence whose overlay and tray state are showing, if any. Only
+    /// that sentence can be cancelled from the overlay, so a click on an
+    /// overlay that has since moved on never reaches another sentence.
+    ui_owner: Option<u64>,
+    /// Stopped sentences cancelled one by one (the overlay's button while an
+    /// earlier sentence still runs), until their pipelines report back.
+    withdrawn: Vec<u64>,
 }
 
 impl CoordinatorState {
@@ -240,6 +255,9 @@ impl CoordinatorState {
             in_flight: Vec::new(),
             cancelled_before: next_ticket,
             next_ticket,
+            recording_ticket: None,
+            ui_owner: None,
+            withdrawn: Vec::new(),
         }
     }
 
@@ -269,6 +287,7 @@ impl CoordinatorState {
     fn settle(&mut self) {
         self.queued_recording = false;
         self.hold = None;
+        self.recording_ticket = None;
         self.stage = if self.in_flight.is_empty() {
             self.disarm_cancel_key();
             Stage::Idle
@@ -443,14 +462,75 @@ impl CoordinatorState {
                 // The earlier FinishGuard may have skipped unload while this
                 // take was still recording, even if its finish is already queued.
                 self.unload_after_discard = !self.in_flight.is_empty();
+                // The UI belonged to the discarded take; see `hand_back_ui`.
+                self.ui_owner = None;
                 self.disarm_if_no_cancellable_work();
                 return CancelScope::QueuedRecording;
             }
         }
         self.unload_after_discard = false;
         self.cancelled_before = self.next_ticket;
+        self.ui_owner = None;
         self.disarm_cancel_key();
         CancelScope::All
+    }
+
+    /// The overlay's button for `sentence`, the sentence it showed when
+    /// clicked. A sentence that no longer owns the overlay (a click that
+    /// arrives late, a second click) cancels nothing. Otherwise only that
+    /// sentence goes while an earlier one is still running: a queued take is
+    /// discarded, a stopped one waiting behind the earlier one is withdrawn.
+    /// With nothing earlier running it is the whole dictation, cancelled as
+    /// before.
+    fn on_cancel_sentence(&mut self, sentence: u64) -> CancelScope {
+        if self.ui_owner != Some(sentence) {
+            return CancelScope::Ignored;
+        }
+        if matches!(self.stage, Stage::Recording(_)) && self.recording_ticket == Some(sentence) {
+            if self.queued_recording {
+                // Same scoped discard as the cancel shortcut.
+                return self.on_cancel(CancelSource::Shortcut);
+            }
+            return self.on_cancel(CancelSource::Explicit);
+        }
+        if !self.is_live(sentence) {
+            return CancelScope::Ignored;
+        }
+        if self
+            .in_flight
+            .iter()
+            .any(|&t| t < sentence && self.is_live(t))
+        {
+            self.pending_release = None;
+            self.withdrawn.push(sentence);
+            self.ui_owner = None;
+            self.disarm_if_no_cancellable_work();
+            return CancelScope::QueuedSentence(sentence);
+        }
+        self.on_cancel(CancelSource::Explicit)
+    }
+
+    /// After a discard or withdrawal: the surviving sentence whose overlay
+    /// and tray were put back (`None` when it had already ended) owns them.
+    fn hand_back_ui(&mut self, restored: Option<u64>) {
+        self.ui_owner = restored.filter(|&t| self.is_live(t));
+    }
+
+    /// A stopped sentence that is still running and not cancelled.
+    fn is_live(&self, ticket: u64) -> bool {
+        ticket >= self.cancelled_before
+            && self.in_flight.contains(&ticket)
+            && !self.withdrawn.contains(&ticket)
+    }
+
+    /// The sentence that gets the overlay and tray back after a later one
+    /// was discarded or withdrawn: the newest one still running.
+    fn survivor(&self) -> Option<u64> {
+        self.in_flight
+            .iter()
+            .copied()
+            .filter(|&t| self.is_live(t))
+            .max()
     }
 
     fn disarm_cancel_key(&mut self) {
@@ -460,11 +540,7 @@ impl CoordinatorState {
     }
 
     fn disarm_if_no_cancellable_work(&mut self) {
-        if !self
-            .in_flight
-            .iter()
-            .any(|&ticket| ticket >= self.cancelled_before)
-        {
+        if !self.in_flight.iter().any(|&ticket| self.is_live(ticket)) {
             self.disarm_cancel_key();
         }
     }
@@ -496,6 +572,10 @@ impl CoordinatorState {
             return false;
         };
         self.in_flight.remove(position);
+        self.withdrawn.retain(|&t| t != ticket);
+        if self.ui_owner == Some(ticket) {
+            self.ui_owner = None;
+        }
         if self.stage == Stage::Processing {
             if self.in_flight.is_empty() {
                 self.settle();
@@ -511,6 +591,7 @@ impl CoordinatorState {
     fn on_start_result(&mut self, binding_id: &str, started: bool) {
         if matches!(&self.stage, Stage::Recording(id) if id == binding_id) {
             if started {
+                self.ui_owner = self.recording_ticket;
                 self.cancel_key_armed = true;
                 // The new take now owns the model's recording lifecycle.
                 self.unload_after_discard = false;
@@ -531,6 +612,8 @@ impl CoordinatorState {
         locked: bool,
     ) -> Effect {
         self.queued_recording = !self.in_flight.is_empty();
+        self.recording_ticket = Some(self.next_ticket);
+        self.next_ticket += 1;
         self.stage = Stage::Recording(binding_id.clone());
         self.hold = Some(Hold { pressed_at, locked });
         Effect::Start {
@@ -540,8 +623,11 @@ impl CoordinatorState {
     }
 
     fn begin_processing(&mut self, binding_id: String, hotkey_string: String) -> Effect {
-        let ticket = self.next_ticket;
-        self.next_ticket += 1;
+        let ticket = self.recording_ticket.take().unwrap_or_else(|| {
+            let ticket = self.next_ticket;
+            self.next_ticket += 1;
+            ticket
+        });
         self.in_flight.push(ticket);
         self.stage = Stage::Processing;
         self.queued_recording = false;
@@ -574,8 +660,10 @@ impl TranscriptionCoordinator {
         thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut state = CoordinatorState::new();
+                let mut shown_sentence = None;
 
                 loop {
+                    publish_overlay_sentence(&app, &mut shown_sentence, state.ui_owner);
                     let cmd = if let Some(deadline) = state.grace_deadline() {
                         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                             Ok(cmd) => cmd,
@@ -622,6 +710,9 @@ impl TranscriptionCoordinator {
                                 cancel(&app, &mut state, CancelSource::Shortcut);
                             }
                         }
+                        Command::CancelSentence { sentence } => {
+                            cancel_sentence(&app, &mut state, sentence)
+                        }
                         Command::ProcessingFinished { ticket } => {
                             let was_armed = state.cancel_key_armed;
                             let unload = state.on_processing_finished(ticket);
@@ -639,6 +730,7 @@ impl TranscriptionCoordinator {
                     if !was_locked && state.is_recording_locked() {
                         emit_recording_phase(&app, RecordingPhase::Locked);
                     }
+                    publish_overlay_sentence(&app, &mut shown_sentence, state.ui_owner);
                 }
                 debug!("Transcription coordinator exited");
             }));
@@ -711,6 +803,11 @@ impl TranscriptionCoordinator {
 
     pub fn request_cancel(&self) {
         self.send_cancel_command(Command::Cancel);
+    }
+
+    /// The overlay's "cancel this sentence" button for the sentence it showed.
+    pub fn request_cancel_sentence(&self, sentence: u64) {
+        self.send_cancel_command(Command::CancelSentence { sentence });
     }
 
     pub fn send_cancel_key(&self, pressed: bool) {
@@ -804,14 +901,20 @@ fn run_effect_guarded(app: &AppHandle, state: &mut CoordinatorState, effect: Eff
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CancelSource {
     Shortcut,
-    /// Explicit app, tray and CLI requests retain whole-pipeline cancellation.
+    /// Tray ("cancel all") and CLI requests retain whole-pipeline
+    /// cancellation. The overlay's button names its sentence instead; see
+    /// [`CoordinatorState::on_cancel_sentence`].
     Explicit,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum CancelScope {
     QueuedRecording,
+    /// A stopped sentence waiting behind an earlier one, withdrawn alone.
+    QueuedSentence(u64),
     All,
+    /// A stale overlay click: nothing is cancelled.
+    Ignored,
 }
 
 impl CancelScope {
@@ -819,6 +922,8 @@ impl CancelScope {
         match self {
             Self::QueuedRecording => discard_recording(),
             Self::All => cancel_all(),
+            // Callers handle a withdrawn sentence themselves.
+            Self::QueuedSentence(_) | Self::Ignored => {}
         }
     }
 }
@@ -838,23 +943,65 @@ fn unregister_cancel_after_dictation(app: &AppHandle) {
 fn cancel(app: &AppHandle, state: &mut CoordinatorState, source: CancelSource) {
     let was_busy = state.stage != Stage::Idle;
     let scope = state.on_cancel(source);
+    apply_cancel(app, state, scope, was_busy);
+}
+
+/// The overlay's "cancel this sentence" button.
+fn cancel_sentence(app: &AppHandle, state: &mut CoordinatorState, sentence: u64) {
+    let was_busy = state.stage != Stage::Idle;
+    let scope = state.on_cancel_sentence(sentence);
+    if scope == CancelScope::Ignored {
+        debug!("Overlay cancel for sentence {sentence} ignored: it no longer owns the overlay");
+        return;
+    }
+    apply_cancel(app, state, scope, was_busy);
+}
+
+/// Tells the overlay which sentence its cancel button is for (`null`: none).
+fn publish_overlay_sentence(app: &AppHandle, shown: &mut Option<u64>, owner: Option<u64>) {
+    if *shown == owner {
+        return;
+    }
+    *shown = owner;
+    if let Err(e) = app.emit_to(OVERLAY_LABEL, OVERLAY_SENTENCE_EVENT, owner) {
+        warn!("Failed to publish the overlay's sentence: {e}");
+    }
+}
+
+const OVERLAY_LABEL: &str = "recording_overlay";
+/// Payload: the sentence ID the overlay's cancel button names, or `null`.
+const OVERLAY_SENTENCE_EVENT: &str = "overlay-sentence";
+
+fn apply_cancel(app: &AppHandle, state: &mut CoordinatorState, scope: CancelScope, was_busy: bool) {
     let still_processing = state.stage == Stage::Processing;
+    let survivor = state.survivor();
     // A full cancel disables Esc even if cancelled work has yet to drain.
     // After a scoped discard it stays armed only for any surviving sentence.
     if !state.cancel_key_armed {
         unregister_cancel_after_dictation(app);
     }
     // Do not let UI cleanup panics kill the coordinator.
-    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        scope.apply(
-            || crate::utils::discard_queued_recording(app, still_processing),
-            || crate::utils::cancel_all_dictation_work(app),
-        );
+    let mut restored = None;
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match scope {
+        CancelScope::QueuedSentence(ticket) => {
+            crate::dictation_turns::withdraw(ticket);
+            restored = survivor.filter(|&t| crate::actions::restore_sentence_ui(app, t));
+        }
+        CancelScope::QueuedRecording => {
+            restored = crate::utils::discard_queued_recording(app, still_processing, survivor);
+        }
+        scope => scope.apply(|| {}, || crate::utils::cancel_all_dictation_work(app)),
     })) {
         error!(
             "Dictation cancellation panicked: {}",
             panic_message(&*payload)
         );
+    }
+    if matches!(
+        scope,
+        CancelScope::QueuedRecording | CancelScope::QueuedSentence(_)
+    ) {
+        state.hand_back_ui(restored);
     }
     if was_busy {
         emit_recording_phase(app, RecordingPhase::Cancelled);
@@ -869,6 +1016,10 @@ fn run_effect(app: &AppHandle, state: &mut CoordinatorState, effect: Effect) {
         } => {
             let started = start(app, &binding_id, &hotkey_string, state.queued_recording);
             state.on_start_result(&binding_id, started);
+            if !started {
+                // A start can fail before or after taking the overlay over.
+                state.hand_back_ui(crate::actions::sentence_owning_ui());
+            }
             if started {
                 emit_recording_phase(app, RecordingPhase::Started);
             }
@@ -2415,6 +2566,235 @@ mod tests {
             assert_eq!(route(&next, false), AfterStop::Transcribe);
             let stop = super::ptt_sentence(&mut state, t0 + ms(2_000), ms(1_800));
             assert!(matches!(stop, Some(Effect::Stop { .. })));
+        }
+    }
+
+    /// RAK-16 M1 S1/S2: the overlay's "cancel this sentence" button names
+    /// the sentence it shows. Only the owner of the overlay can be
+    /// cancelled from it; a click that arrives after the overlay changed hands
+    /// cancels nothing.
+    mod overlay_cancel {
+        use super::*;
+
+        /// A stopped, then B recording behind it and owning the overlay.
+        fn a_then_b_recording(state: &mut CoordinatorState, now: Instant) -> (u64, u64) {
+            let a = ticket_of(&ptt_sentence(state, now, ms(500)));
+            assert_eq!(
+                state.ui_owner,
+                Some(a),
+                "A keeps the overlay after it stops"
+            );
+            assert!(matches!(
+                state.on_input(ptt_input(true), now + ms(600)),
+                Some(Effect::Start { .. })
+            ));
+            state.on_start_result(BINDING, true);
+            assert!(state.queued_recording);
+            let b = state.ui_owner.expect("B owns the overlay once it records");
+            assert!(b > a);
+            (a, b)
+        }
+
+        #[test]
+        fn b_recording_drops_only_b_and_a_gets_the_overlay_back_and_ends_once() {
+            let mut state = CoordinatorState::new();
+            let now = Instant::now();
+            let (a, b) = a_then_b_recording(&mut state, now);
+
+            assert_eq!(state.on_cancel_sentence(b), CancelScope::QueuedRecording);
+            assert_eq!(state.stage, Stage::Processing);
+            assert_eq!(state.in_flight, [a]);
+            assert!(state.cancel_key_armed, "A is still cancellable");
+            // The executor put A's overlay and tray back.
+            state.hand_back_ui(Some(a));
+            assert_eq!(state.ui_owner, Some(a));
+
+            // B's key comes up later: nothing new starts or stops.
+            assert!(state.on_input(ptt_input(false), now + ms(700)).is_none());
+            assert!(state.on_grace_expired().is_none());
+            // A finishes normally, exactly once.
+            assert!(state.on_processing_finished(a));
+            assert_eq!(state.stage, Stage::Idle);
+            assert_eq!(state.ui_owner, None);
+            assert!(!state.on_processing_finished(a), "no second finish");
+        }
+
+        #[test]
+        fn repeated_and_late_clicks_cancel_nothing() {
+            let mut state = CoordinatorState::new();
+            let now = Instant::now();
+            let (a, b) = a_then_b_recording(&mut state, now);
+            assert_eq!(state.on_cancel_sentence(b), CancelScope::QueuedRecording);
+            state.hand_back_ui(Some(a));
+
+            // A second click on B's overlay, and a made-up ID.
+            assert_eq!(state.on_cancel_sentence(b), CancelScope::Ignored);
+            assert_eq!(state.on_cancel_sentence(b + 100), CancelScope::Ignored);
+            assert_eq!(state.in_flight, [a], "A untouched");
+            assert_eq!(state.ui_owner, Some(a));
+
+            // A ends; a late click on its overlay cancels nothing either,
+            // not even the next sentence.
+            assert!(state.on_processing_finished(a));
+            assert_eq!(state.on_cancel_sentence(a), CancelScope::Ignored);
+            let c = ticket_of(&ptt_sentence(&mut state, now + ms(2_000), ms(500)));
+            assert_eq!(state.ui_owner, Some(c));
+            assert_eq!(state.on_cancel_sentence(a), CancelScope::Ignored);
+            assert_eq!(state.on_cancel_sentence(b), CancelScope::Ignored);
+            assert_eq!(state.in_flight, [c], "C untouched");
+        }
+
+        /// A click on A's overlay that arrives after B started (the overlay
+        /// already moved to B) cancels neither A nor B.
+        #[test]
+        fn click_for_a_after_b_took_the_overlay_cancels_nothing() {
+            let mut state = CoordinatorState::new();
+            let now = Instant::now();
+            let (a, b) = a_then_b_recording(&mut state, now);
+            assert_eq!(state.on_cancel_sentence(a), CancelScope::Ignored);
+            assert!(matches!(state.stage, Stage::Recording(_)));
+            assert_eq!(state.in_flight, [a]);
+            assert_eq!(state.ui_owner, Some(b));
+        }
+
+        #[test]
+        fn after_dropping_b_a_can_be_cancelled_from_its_overlay() {
+            let mut state = CoordinatorState::new();
+            let now = Instant::now();
+            let (a, b) = a_then_b_recording(&mut state, now);
+            assert_eq!(state.on_cancel_sentence(b), CancelScope::QueuedRecording);
+            state.hand_back_ui(Some(a));
+            assert_eq!(state.on_cancel_sentence(a), CancelScope::All);
+            assert!(!state.cancel_key_armed);
+            assert_eq!(state.ui_owner, None);
+            // A's pipeline drains as cancelled.
+            assert!(!state.on_processing_finished(a));
+            assert_eq!(state.stage, Stage::Idle);
+        }
+
+        /// A ended before its overlay could be handed back: it is not shown
+        /// again, and no click can reach it.
+        #[test]
+        fn a_already_ended_is_not_revived() {
+            let mut state = CoordinatorState::new();
+            let now = Instant::now();
+            let (a, b) = a_then_b_recording(&mut state, now);
+            assert_eq!(state.on_cancel_sentence(b), CancelScope::QueuedRecording);
+            state.hand_back_ui(None);
+            assert_eq!(state.ui_owner, None);
+            assert_eq!(state.on_cancel_sentence(a), CancelScope::Ignored);
+            // A's finish was already queued; a stale hand-back for a finished
+            // sentence is refused too.
+            assert!(state.on_processing_finished(a));
+            state.hand_back_ui(Some(a));
+            assert_eq!(state.ui_owner, None);
+        }
+
+        /// B stopped and waiting its turn behind A: only B is withdrawn.
+        #[test]
+        fn b_waiting_behind_a_is_withdrawn_alone() {
+            let mut state = CoordinatorState::new();
+            let now = Instant::now();
+            let a = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+            let b = ticket_of(&ptt_sentence(&mut state, now + ms(600), ms(500)));
+            assert_eq!(state.ui_owner, Some(b));
+            assert_eq!(state.on_cancel_sentence(b), CancelScope::QueuedSentence(b));
+            assert_eq!(
+                state.in_flight,
+                [a, b],
+                "B reports back when its pipeline ends"
+            );
+            assert!(state.cancel_key_armed, "A is still cancellable");
+            state.hand_back_ui(Some(a));
+            assert_eq!(state.ui_owner, Some(a));
+            assert_eq!(state.on_cancel_sentence(b), CancelScope::Ignored, "repeat");
+
+            // B's pipeline ends (its wait for the turn returns false).
+            assert!(!state.on_processing_finished(b));
+            assert_eq!(state.in_flight, [a]);
+            assert_eq!(state.ui_owner, Some(a));
+            // A ends normally, once.
+            state.on_processing_finished(a);
+            assert_eq!(state.stage, Stage::Idle);
+            assert!(!state.cancel_key_armed);
+        }
+
+        /// The withdrawn B no longer keeps the cancel key armed once A ends,
+        /// and the survivor for the hand-back is never the withdrawn one.
+        #[test]
+        fn withdrawn_sentence_is_not_a_survivor() {
+            let mut state = CoordinatorState::new();
+            let now = Instant::now();
+            let a = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+            let b = ticket_of(&ptt_sentence(&mut state, now + ms(600), ms(500)));
+            assert_eq!(state.on_cancel_sentence(b), CancelScope::QueuedSentence(b));
+            assert_eq!(state.survivor(), Some(a));
+            state.on_processing_finished(a);
+            assert_eq!(state.survivor(), None);
+            assert!(
+                !state.cancel_key_armed,
+                "only the withdrawn B is left: nothing to cancel"
+            );
+            state.on_processing_finished(b);
+            assert_eq!(state.stage, Stage::Idle);
+        }
+
+        /// Alone, the overlay's button cancels the whole dictation as before,
+        /// whether recording or processing; tray and CLI stay "cancel all".
+        #[test]
+        fn single_sentence_and_cancel_all() {
+            let mut state = CoordinatorState::new();
+            let now = Instant::now();
+            assert!(matches!(
+                state.on_input(ptt_input(true), now),
+                Some(Effect::Start { .. })
+            ));
+            state.on_start_result(BINDING, true);
+            let a = state.ui_owner.unwrap();
+            assert_eq!(state.on_cancel_sentence(a), CancelScope::All);
+            assert_eq!(state.stage, Stage::Idle);
+
+            let a = ticket_of(&ptt_sentence(&mut state, now + ms(1_000), ms(500)));
+            assert_eq!(state.on_cancel_sentence(a), CancelScope::All);
+            state.on_processing_finished(a);
+
+            // Tray/CLI: everything, also with a queued take.
+            let (a, _b) = a_then_b_recording(&mut state, now + ms(3_000));
+            assert_eq!(state.on_cancel(CancelSource::Explicit), CancelScope::All);
+            assert_eq!(state.ui_owner, None);
+            assert_eq!(state.in_flight, [a]);
+        }
+
+        /// The cancel shortcut's discard also hands the overlay back.
+        #[test]
+        fn shortcut_discard_clears_b_as_owner() {
+            let mut state = CoordinatorState::new();
+            let now = Instant::now();
+            let (a, b) = a_then_b_recording(&mut state, now);
+            assert_eq!(
+                state.on_cancel(CancelSource::Shortcut),
+                CancelScope::QueuedRecording
+            );
+            assert_eq!(state.ui_owner, None);
+            state.hand_back_ui(state.survivor());
+            assert_eq!(state.ui_owner, Some(a));
+            assert_eq!(state.on_cancel_sentence(b), CancelScope::Ignored);
+        }
+
+        /// A failed queued start keeps whichever sentence still owns the UI.
+        #[test]
+        fn failed_queued_start_leaves_ownership_to_the_executor() {
+            let mut state = CoordinatorState::new();
+            let now = Instant::now();
+            let a = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+            assert!(matches!(
+                state.on_input(ptt_input(true), now + ms(600)),
+                Some(Effect::Start { .. })
+            ));
+            state.on_start_result(BINDING, false);
+            assert_eq!(state.ui_owner, Some(a), "unchanged until the executor says");
+            state.hand_back_ui(None);
+            assert_eq!(state.ui_owner, None);
         }
     }
 }

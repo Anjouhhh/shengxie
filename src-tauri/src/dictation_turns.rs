@@ -19,6 +19,27 @@ static TURNS: DictationTurns = DictationTurns::new();
 /// over and the action claiming it. Stop effects run serially on the
 /// coordinator, so no second stop can overwrite this slot.
 static HANDED: Mutex<Option<u64>> = Mutex::new(None);
+/// Sentences cancelled one by one from the overlay while an earlier one
+/// still runs, until their pipelines end.
+static WITHDRAWN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+fn withdrawn() -> std::sync::MutexGuard<'static, Vec<u64>> {
+    WITHDRAWN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Cancels one stopped sentence and nothing else: it gives up its place in
+/// line, so a wait for its turn returns false, and its pipeline sees
+/// [`is_withdrawn`] at every later cancellation check. Its pipeline still
+/// ends normally and reports the finish to the coordinator.
+pub fn withdraw(ticket: u64) {
+    withdrawn().push(ticket);
+    TURNS.finish(ticket);
+}
+
+/// Whether `ticket` was withdrawn by [`withdraw`].
+pub fn is_withdrawn(ticket: u64) -> bool {
+    withdrawn().contains(&ticket)
+}
 
 fn handed() -> std::sync::MutexGuard<'static, Option<u64>> {
     HANDED.lock().unwrap_or_else(PoisonError::into_inner)
@@ -75,6 +96,10 @@ pub struct TurnGuard {
 }
 
 impl TurnGuard {
+    pub fn ticket(&self) -> u64 {
+        self.ticket
+    }
+
     /// Waits, off the async runtime's worker threads, until every earlier
     /// sentence has finished. Returns false if this turn can no longer come
     /// up (already finished), which the caller treats as cancelled.
@@ -97,6 +122,8 @@ impl Drop for TurnGuard {
 
 fn finish(app: &AppHandle, ticket: u64) {
     TURNS.finish(ticket);
+    withdrawn().retain(|&t| t != ticket);
+    crate::actions::sentence_ended(app, ticket);
     if let Some(coordinator) = app.try_state::<TranscriptionCoordinator>() {
         coordinator.notify_processing_finished(ticket);
     }
