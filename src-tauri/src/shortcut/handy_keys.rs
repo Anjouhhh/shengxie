@@ -147,6 +147,7 @@ impl HandyKeysState {
                             &binding_id,
                             &hotkey_string,
                         );
+                        Self::publish_modifier_only(&hotkey_to_binding);
                         let _ = response.send(result);
                     }
                     ManagerCommand::Unregister {
@@ -159,6 +160,7 @@ impl HandyKeysState {
                             &mut hotkey_to_binding,
                             &binding_id,
                         );
+                        Self::publish_modifier_only(&hotkey_to_binding);
                         let _ = response.send(result);
                     }
                     ManagerCommand::Shutdown => {
@@ -176,7 +178,17 @@ impl HandyKeysState {
             }
         }
 
+        super::set_modifier_only_binding(false);
         info!("handy-keys manager thread stopped");
+    }
+
+    /// handy-keys swallows the modifiers of a modifier-only hotkey before the
+    /// Windows Escape hook sees them; tell that hook whether any is active.
+    fn publish_modifier_only(hotkey_to_binding: &HashMap<HotkeyId, (String, String)>) {
+        let any = hotkey_to_binding
+            .values()
+            .any(|(_, hotkey_string)| is_modifier_only(hotkey_string));
+        super::set_modifier_only_binding(any);
     }
 
     /// Register a hotkey
@@ -376,6 +388,13 @@ impl Drop for HandyKeysState {
 }
 
 /// Convert handy-keys Modifiers to a list of strings
+/// A hotkey with modifiers and no key (`alt_right`, `ctrl+super`).
+fn is_modifier_only(hotkey_string: &str) -> bool {
+    hotkey_string
+        .parse::<Hotkey>()
+        .is_ok_and(|hotkey| hotkey.key.is_none())
+}
+
 fn modifiers_to_strings(modifiers: handy_keys::Modifiers) -> Vec<String> {
     let mut result = Vec::new();
 
@@ -522,4 +541,29 @@ pub fn stop_handy_keys_recording(app: AppHandle) -> Result<(), String> {
     let result = state.stop_recording();
     super::resume_all_shortcuts(&app);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_modifier_only;
+
+    #[test]
+    fn modifier_only_bindings_are_the_ones_handy_keys_can_swallow() {
+        // Default dictation binding and other pure-modifier chords.
+        for binding in ["alt_right", "ctrl+super", "ctrl+win", "ctrl+shift"] {
+            assert!(is_modifier_only(binding), "{binding}");
+        }
+        // A key makes the binding ordinary: its modifiers reach later hooks.
+        for binding in [
+            "ctrl+f9",
+            "shift+f9",
+            "super+f9",
+            "ctrl+shift+space",
+            "f9",
+            "escape",
+        ] {
+            assert!(!is_modifier_only(binding), "{binding}");
+        }
+        assert!(!is_modifier_only("not a binding"));
+    }
 }

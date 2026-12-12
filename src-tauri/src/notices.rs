@@ -51,6 +51,9 @@ pub enum NoticeCode {
     PostProcessFailed,
     FileTranscriptionFailed,
     FilePostProcessFailed,
+    /// A press while one sentence is processing and another already waits
+    /// (Shengxie, RAK-16): nothing was recorded.
+    PreviousSentenceProcessing,
 }
 
 impl NoticeCode {
@@ -65,7 +68,8 @@ impl NoticeCode {
             | Self::RecordingFailed
             | Self::ModelLoadFailed
             | Self::NoModelSelected
-            | Self::FileTranscriptionFailed => NoticeLevel::Error,
+            | Self::FileTranscriptionFailed
+            | Self::PreviousSentenceProcessing => NoticeLevel::Error,
             Self::PostProcessFailed | Self::FilePostProcessFailed => NoticeLevel::Warning,
         }
     }
@@ -85,6 +89,7 @@ impl NoticeCode {
             Self::PostProcessFailed => &strings.post_process_failed_title,
             Self::FileTranscriptionFailed => &strings.file_transcription_failed_title,
             Self::FilePostProcessFailed => &strings.file_post_process_failed_title,
+            Self::PreviousSentenceProcessing => &strings.previous_sentence_processing_title,
         }
     }
 }
@@ -168,7 +173,16 @@ fn publish(app: &AppHandle, active: &[Notice], raised: Option<Notice>) {
 /// overlay.
 pub fn raise(app: &AppHandle, notice: Notice) {
     if notice.source == NoticeSource::Dictation {
-        overlay::show_overlay_notice(app, &notice);
+        overlay::show_overlay_notice(app, &notice, None);
+    }
+    raise_without_overlay(app, notice);
+}
+
+/// [`raise`] for one sentence's dictation: the overlay shows the notice only
+/// if that sentence still owns it when the notice gets there.
+pub fn raise_for(app: &AppHandle, notice: Notice, owner: overlay::OverlayOwner) {
+    if notice.source == NoticeSource::Dictation {
+        overlay::show_overlay_notice(app, &notice, Some(owner));
     }
     raise_without_overlay(app, notice);
 }

@@ -15,6 +15,7 @@ use super::{
 };
 use crate::audio_toolkit::OutputLanguageEvidence;
 use crate::engine_supervisor::{EngineError, LoadedInfo, StreamHandle, StreamProgress};
+use crate::overlay::OverlayOwner;
 use crate::settings::{get_settings, AppSettings};
 
 /// One recording's live decode.
@@ -41,6 +42,7 @@ impl<'a> LiveSession<'a> {
         mode: LiveDecode,
         info: &LoadedInfo,
         model_id: &str,
+        owner: OverlayOwner,
     ) -> Option<Self> {
         if mode == LiveDecode::None {
             return None;
@@ -55,7 +57,7 @@ impl<'a> LiveSession<'a> {
                 // A stream's language is fixed before any audio, so it can't
                 // be detected; a detect plan falls back.
                 let setup = tm.setup_for(info, &settings, &plan, &[]);
-                let stream = StreamSession::begin(tm, info, &settings, &setup, model_id)?;
+                let stream = StreamSession::begin(tm, info, &settings, &setup, model_id, owner)?;
                 LiveDecoder::Stream(stream, Box::new(setup))
             }
             LiveDecode::Chunked => {
@@ -160,6 +162,7 @@ impl<'a> StreamSession<'a> {
         settings: &AppSettings,
         setup: &RunSetup,
         model_id: &str,
+        owner: OverlayOwner,
     ) -> Option<Self> {
         let output_language = setup.output_language(settings, None);
 
@@ -178,7 +181,7 @@ impl<'a> StreamSession<'a> {
                     perf.record_emit();
                     let (committed, tentative) =
                         preview_script.convert(&text.committed, &text.tentative);
-                    emit_stream_text(&app_handle, &committed, &tentative);
+                    emit_stream_text(&app_handle, owner, &committed, &tentative);
                 }
                 perf.maybe_log();
             }

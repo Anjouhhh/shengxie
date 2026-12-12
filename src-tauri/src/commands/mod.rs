@@ -16,6 +16,16 @@ pub fn cancel_operation(app: AppHandle) {
     cancel_current_operation(&app);
 }
 
+/// The overlay's "cancel this sentence" button. `sentence` is the ID the
+/// overlay was given for what it shows; a stale ID cancels nothing.
+#[tauri::command]
+#[specta::specta]
+pub fn cancel_sentence(app: AppHandle, sentence: u32) {
+    if let Some(coordinator) = app.try_state::<crate::TranscriptionCoordinator>() {
+        coordinator.request_cancel_sentence(u64::from(sentence));
+    }
+}
+
 #[tauri::command]
 #[specta::specta]
 pub fn is_portable() -> bool {

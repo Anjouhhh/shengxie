@@ -9,14 +9,18 @@
 //! The active implementation is determined by the `keyboard_implementation`
 //! setting and can be changed at runtime.
 
+#[cfg(any(windows, test))]
+mod escape_state;
 mod handler;
 pub mod handy_keys;
 pub mod tauri_impl;
+#[cfg(windows)]
+mod windows_escape;
 
 use log::{debug, error, info, warn};
 use serde::Serialize;
 use specta::Type;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tauri::{AppHandle, Emitter, Manager};
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -61,13 +65,55 @@ pub fn init_shortcuts(app: &AppHandle) {
 }
 
 /// Whether the recording lifecycle currently wants the cancel shortcut.
-/// Written synchronously by start/stop, so it always holds the latest request.
+/// Written synchronously by the coordinator lifecycle, so it always holds the latest request.
 static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-/// Whether the cancel shortcut is actually registered with the backend.
+/// Odd while a registered handy-keys binding is modifier-only (`alt_right`,
+/// `ctrl+super`): handy-keys swallows those modifiers before the Windows
+/// Escape hook sees them, so the hook cannot tell Escape from a combination
+/// and never claims it. Bumped on every change, so the hook notices a veto
+/// that came and went between two keystrokes. Kept up to date by the
+/// handy-keys manager thread.
+pub(crate) static MODIFIER_ONLY_BINDING: AtomicU64 = AtomicU64::new(0);
+
+/// Sets the modifier-only veto, bumping [`MODIFIER_ONLY_BINDING`] on a change.
+pub(crate) fn set_modifier_only_binding(vetoed: bool) {
+    let _ = MODIFIER_ONLY_BINDING.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+        ((value % 2 == 1) != vetoed).then_some(value + 1)
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+enum RegisteredCancel {
+    #[cfg(windows)]
+    WindowsEscape,
+    Shortcut(KeyboardImplementation, ShortcutBinding),
+}
+
+/// The exact backend and binding to remove, even if settings changed in the meantime.
 /// The lock also serializes reconciliation passes.
 #[cfg(not(target_os = "linux"))]
-static CANCEL_REGISTERED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+static CANCEL_REGISTERED: std::sync::Mutex<Option<RegisteredCancel>> = std::sync::Mutex::new(None);
+
+#[cfg(any(windows, test))]
+fn uses_windows_escape(implementation: KeyboardImplementation, binding: &str) -> bool {
+    implementation != KeyboardImplementation::None
+        && (binding.eq_ignore_ascii_case("escape") || binding.eq_ignore_ascii_case("esc"))
+}
+
+#[cfg(windows)]
+pub fn init_windows_escape(app: &AppHandle) {
+    let callback = app
+        .state::<crate::TranscriptionCoordinator>()
+        .windows_escape_sender();
+    match windows_escape::WindowsEscape::start(&CANCEL_REQUESTED, &MODIFIER_ONLY_BINDING, callback)
+    {
+        Ok(escape) => {
+            app.manage(escape);
+        }
+        Err(error) => error!("Failed to initialize Windows Escape input: {error}"),
+    }
+}
 
 /// Register the cancel shortcut (called when recording starts)
 pub fn register_cancel_shortcut(app: &AppHandle) {
@@ -79,7 +125,7 @@ pub fn register_cancel_shortcut(app: &AppHandle) {
     schedule_cancel_reconcile(app);
 }
 
-/// Unregister the cancel shortcut (called when recording stops)
+/// Unregister the cancel shortcut once there is no longer active dictation
 pub fn unregister_cancel_shortcut(app: &AppHandle) {
     crate::secure_input::unregister_cancel_fallback(app);
 
@@ -111,24 +157,61 @@ fn reconcile_cancel_shortcut(app: &AppHandle) {
     {
         let mut registered = CANCEL_REGISTERED.lock().unwrap_or_else(|e| e.into_inner());
         let requested = CANCEL_REQUESTED.load(Ordering::SeqCst);
-        if requested == *registered {
-            return;
-        }
-
-        let Some(cancel_binding) = get_settings(app).bindings.get("cancel").cloned() else {
-            return;
-        };
-
-        if requested {
-            match register_shortcut(app, cancel_binding) {
-                Ok(()) => *registered = true,
-                Err(e) => error!("Failed to register cancel shortcut: {}", e),
+        match (requested, registered.as_ref()) {
+            (true, None) => {
+                let settings = get_settings(app);
+                let Some(binding) = settings.bindings.get("cancel").cloned() else {
+                    return;
+                };
+                let implementation = settings.keyboard_implementation;
+                #[cfg(windows)]
+                if uses_windows_escape(implementation, &binding.current_binding) {
+                    if let Some(escape) = app.try_state::<windows_escape::WindowsEscape>() {
+                        escape.set_armed(true);
+                        *registered = Some(RegisteredCancel::WindowsEscape);
+                    } else {
+                        error!("Windows Escape input unavailable; use the visible cancel action");
+                    }
+                    return;
+                }
+                let result = match implementation {
+                    KeyboardImplementation::Tauri => {
+                        tauri_impl::register_shortcut(app, binding.clone())
+                    }
+                    KeyboardImplementation::HandyKeys => {
+                        handy_keys::register_shortcut(app, binding.clone())
+                    }
+                    KeyboardImplementation::None => return,
+                };
+                match result {
+                    Ok(()) => {
+                        *registered = Some(RegisteredCancel::Shortcut(implementation, binding))
+                    }
+                    Err(e) => error!("Failed to register cancel shortcut: {e}"),
+                }
             }
-        } else {
-            match unregister_shortcut(app, cancel_binding) {
-                Ok(()) => *registered = false,
-                Err(e) => error!("Failed to unregister cancel shortcut: {}", e),
+            #[cfg(windows)]
+            (false, Some(RegisteredCancel::WindowsEscape)) => {
+                app.state::<windows_escape::WindowsEscape>()
+                    .set_armed(false);
+                *registered = None;
             }
+            (false, Some(RegisteredCancel::Shortcut(implementation, binding))) => {
+                let result = match implementation {
+                    KeyboardImplementation::Tauri => {
+                        tauri_impl::unregister_shortcut(app, binding.clone())
+                    }
+                    KeyboardImplementation::HandyKeys => {
+                        handy_keys::unregister_shortcut(app, binding.clone())
+                    }
+                    KeyboardImplementation::None => Ok(()),
+                };
+                match result {
+                    Ok(()) => *registered = None,
+                    Err(e) => error!("Failed to unregister cancel shortcut: {e}"),
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -1584,5 +1667,26 @@ mod tests {
             assert!(key.parse::<Shortcut>().is_ok(), "Tauri rejected {key}");
             assert!(key.parse::<Hotkey>().is_ok(), "HandyKeys rejected {key}");
         }
+    }
+}
+
+#[cfg(test)]
+mod cancel_backend_tests {
+    use super::*;
+
+    #[test]
+    fn bare_escape_uses_the_continuous_windows_observer_not_a_registration_id() {
+        for escape in ["escape", "Esc"] {
+            assert!(uses_windows_escape(
+                KeyboardImplementation::HandyKeys,
+                escape
+            ));
+            assert!(uses_windows_escape(KeyboardImplementation::Tauri, escape));
+            assert!(!uses_windows_escape(KeyboardImplementation::None, escape));
+        }
+        assert!(!uses_windows_escape(
+            KeyboardImplementation::HandyKeys,
+            "ctrl_right+escape"
+        ));
     }
 }

@@ -176,3 +176,49 @@ fn finish_returns_the_detector_for_the_next_recording() {
     assert_eq!(captured.vad.frame_samples(), FRAME);
     assert_eq!(captured.vad.hangover_for(VadPolicy::Streaming), 20);
 }
+
+// "Too short" gate inputs (plan v4 Task 3). FRAME is 4 samples, so one
+// frame at 16 kHz is 0.25 ms; the tests below use frame counts that land on
+// whole milliseconds.
+
+#[test]
+fn stats_measure_real_samples_and_speech_frames() {
+    let mut h = harness(VadPolicy::Offline);
+    // 8_000 frames: 2 s delivered, 800 frames (200 ms) of it speech.
+    for i in 0..8_000 {
+        let value = if i < 800 { 1.0 } else { 0.0 };
+        h.sink.process_chunk(chunk(&[value; FRAME], FRAME));
+    }
+    let stats = h.sink.finish().stats;
+    assert_eq!(stats.capture_ms, 2_000);
+    assert_eq!(stats.speech_ms, 200);
+}
+
+#[test]
+fn stats_ignore_the_final_chunks_zero_padding() {
+    let mut h = harness(VadPolicy::Offline);
+    for _ in 0..1_199 {
+        h.sink.process_chunk(chunk(&[0.0; FRAME], FRAME));
+    }
+    // One real sample short of 300 ms: 4_796 + 3 = 4_799 samples.
+    h.sink.process_chunk(chunk(&[0.0; FRAME], 3));
+    assert_eq!(h.sink.finish().stats.capture_ms, 299);
+}
+
+#[test]
+fn stats_with_vad_disabled_count_everything_as_speech() {
+    let mut h = harness(VadPolicy::Disabled);
+    for _ in 0..1_200 {
+        h.sink.process_chunk(chunk(&[0.0; FRAME], FRAME));
+    }
+    let stats = h.sink.finish().stats;
+    assert_eq!(stats.capture_ms, 300);
+    assert_eq!(stats.speech_ms, 300);
+}
+
+#[test]
+fn stats_of_a_recording_with_no_audio_are_zero() {
+    let h = harness(VadPolicy::Offline);
+    let stats = h.sink.finish().stats;
+    assert_eq!((stats.capture_ms, stats.speech_ms), (0, 0));
+}

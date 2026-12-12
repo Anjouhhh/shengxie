@@ -216,33 +216,54 @@ unsafe fn process_integrity_level(
     Ok(*GetSidSubAuthority(sid, count.saturating_sub(1)))
 }
 
-/// Centralized cancellation function that can be called from anywhere in the app.
-/// Handles cancelling both recording and transcription operations and updates UI state.
+/// Queue an explicit whole-pipeline cancel with the dictation lifecycle events.
 pub fn cancel_current_operation(app: &AppHandle) {
-    let recording_was_active = abandon_current_operation(app);
-
-    // Notify coordinator so it can keep lifecycle state coherent.
     if let Some(coordinator) = app.try_state::<TranscriptionCoordinator>() {
-        coordinator.notify_cancel(recording_was_active);
+        coordinator.request_cancel();
+    } else {
+        abandon_current_operation(app);
     }
-
-    info!("Operation cancellation completed - returned to idle state");
 }
 
-/// The work of [`cancel_current_operation`] without telling the coordinator:
-/// for the coordinator itself, which resets its own state, so a queued
-/// cancel cannot land on a recording that starts afterwards. Returns whether
-/// a recording was active.
-pub fn abandon_current_operation(app: &AppHandle) -> bool {
-    info!("Initiating operation cancellation...");
+/// Discard a recording without touching the decoder or an earlier sentence.
+pub fn discard_queued_recording(
+    app: &AppHandle,
+    still_processing: bool,
+    survivor: Option<u64>,
+) -> Option<u64> {
+    app.state::<Arc<AudioRecordingManager>>()
+        .discard_current_recording();
+    if !still_processing {
+        // The earlier sentence may have finished while this take was still
+        // recording, in which case its finish guard left the model loaded.
+        app.state::<Arc<TranscriptionManager>>()
+            .maybe_unload_immediately("discarded queued recording");
+    }
+    // The overlay and tray belonged to the discarded take. The earlier
+    // sentence gets them back while it still runs (with its own cancel
+    // button); one that has already ended is not shown again.
+    let restored = survivor.filter(|&ticket| crate::actions::restore_sentence_ui(app, ticket));
+    if restored.is_none() {
+        // Nobody owns them now, so a state the discarded take had queued
+        // can't bring its overlay back.
+        crate::actions::release_ui_owner();
+        hide_recording_overlay(app);
+        set_tray_state(app, crate::tray::TrayIconState::Idle, None);
+    }
+    restored
+}
 
-    // Unregister the cancel shortcut asynchronously
+/// Cancel all work immediately, without sending a command back to the coordinator.
+/// Also used for panic recovery, where the normal per-recording policy cannot apply.
+pub fn abandon_current_operation(app: &AppHandle) {
     shortcut::unregister_cancel_shortcut(app);
+    cancel_all_dictation_work(app);
+}
 
-    // Cancel any ongoing recording
-    let audio_manager = app.state::<Arc<AudioRecordingManager>>();
-    let recording_was_active = audio_manager.is_recording();
-    audio_manager.cancel_recording();
+/// Cancel all capture and decode work; the caller owns shortcut registration.
+pub fn cancel_all_dictation_work(app: &AppHandle) {
+    info!("Initiating operation cancellation...");
+    app.state::<Arc<AudioRecordingManager>>().cancel_recording();
 
     // Abandon any live streaming transcription, and stop a transcription
     // already in progress
@@ -250,16 +271,16 @@ pub fn abandon_current_operation(app: &AppHandle) -> bool {
     tm.cancel_stream();
     tm.cancel_transcription();
 
-    // Update tray icon and hide overlay
-    set_tray_state(app, crate::tray::TrayIconState::Idle);
+    // Update tray icon and hide overlay. Every sentence is cancelled: the
+    // overlay belongs to none of them now, so a state one of them still had
+    // queued can't bring it back.
+    crate::actions::release_ui_owner();
+    set_tray_state(app, crate::tray::TrayIconState::Idle, None);
     hide_recording_overlay(app);
 
-    // Unload model if immediate unload is enabled. Done before notifying the
-    // coordinator, so a recording started next always loads afresh; it
-    // doesn't wait for the cancelled work, so it never blocks this thread.
+    // Unload model if immediate unload is enabled. A recording started next
+    // always loads afresh; this does not wait for the cancelled work.
     tm.maybe_unload_immediately("cancellation");
-
-    recording_was_active
 }
 
 /// Check if using the Wayland display server protocol

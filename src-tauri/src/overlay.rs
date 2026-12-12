@@ -526,7 +526,66 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
     }
 }
 
-fn show_overlay_state(app_handle: &AppHandle, state: &str) {
+/// Who an overlay state belongs to: the recording session that produced it
+/// and that sentence's ticket, if it has one (the overlay's cancel button
+/// names it). Fixed by the producer when it decides to show a phase, and
+/// carried unchanged to the screen (RAK-16): nothing fills it in later from
+/// whatever sentence happens to be current.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct OverlayOwner {
+    pub session: u64,
+    pub sentence: Option<u64>,
+}
+
+impl OverlayOwner {
+    /// Whether a state this owner produced may still reach the screen: only
+    /// while its session still owns the overlay. A state that arrives after a
+    /// newer recording took the overlay over (or after the overlay was given
+    /// back to someone else) is stale and is dropped, so it never covers the
+    /// newer sentence or hands its own ticket to the newer sentence's button.
+    pub fn is_current(self, ui_session: u64) -> bool {
+        self.session == ui_session
+    }
+
+    /// The `show-overlay` payload: the state with the owner that produced
+    /// it, in one event, so the overlay can never pair a state, stream
+    /// update or ready signal with another sentence's ticket.
+    pub fn show(self, state: &str) -> OverlayShow {
+        OverlayShow {
+            state: state.to_string(),
+            owner: Some(self),
+        }
+    }
+}
+
+/// One `show-overlay` event: a state and the owner it shows (`None` for a
+/// notice, which has no cancel button).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct OverlayShow {
+    pub state: String,
+    pub owner: Option<OverlayOwner>,
+}
+
+/// Whether `owner` still owns the overlay. Runs on the main thread, where
+/// every show and owner-scoped hide is applied in order.
+pub(crate) fn owner_admitted(owner: Option<OverlayOwner>) -> bool {
+    match owner {
+        None => true,
+        Some(owner) => {
+            let current = owner.is_current(crate::actions::ui_session());
+            if !current {
+                log::debug!(
+                    "Dropping a stale overlay update from session {} (sentence {:?})",
+                    owner.session,
+                    owner.sentence
+                );
+            }
+            current
+        }
+    }
+}
+
+fn show_overlay_state(app_handle: &AppHandle, state: &str, owner: OverlayOwner) {
     // Whether the overlay shows at all is governed by overlay_style; position
     // only chooses Top vs Bottom placement. Checked here (off the main thread)
     // so the common overlay-disabled case never pays for a main-thread hop.
@@ -534,8 +593,9 @@ fn show_overlay_state(app_handle: &AppHandle, state: &str) {
     if settings.overlay_style == OverlayStyle::None {
         return;
     }
+    // A recording or transcribing session is on the overlay (this one, or a
+    // newer one if this state turns out stale below).
     OVERLAY_SESSION_SHOWING.store(true, Ordering::SeqCst);
-    OVERLAY_SESSION_LIVE.store(is_live_state(state), Ordering::SeqCst);
 
     // The rest queries monitors and the cursor and mutates window geometry. On
     // Linux the monitor/cursor lookups hit GDK/Xlib on the process's shared X11
@@ -547,16 +607,31 @@ fn show_overlay_state(app_handle: &AppHandle, state: &str) {
     // inline when already on the main thread, so this never deadlocks.
     let handle = app_handle.clone();
     let state = state.to_string();
-    let _ = app_handle.run_on_main_thread(move || show_overlay_state_on_main(&handle, &state));
+    let _ = app_handle.run_on_main_thread(move || {
+        // Decided where it is applied: a newer recording may have taken the
+        // overlay over while this show was queued.
+        if !owner_admitted(Some(owner)) {
+            // Set above on the chance this state was current. If nobody owns
+            // the overlay now (everything was cancelled or discarded), no
+            // session is on it.
+            if crate::actions::ui_session() == 0 {
+                OVERLAY_SESSION_SHOWING.store(false, Ordering::SeqCst);
+            }
+            return;
+        }
+        OVERLAY_SESSION_LIVE.store(is_live_state(&state), Ordering::SeqCst);
+        show_overlay_state_on_main(&handle, owner.show(&state));
+    });
 }
 
-fn show_overlay_state_on_main(app_handle: &AppHandle, state: &str) {
+fn show_overlay_state_on_main(app_handle: &AppHandle, show: OverlayShow) {
+    let state = show.state.as_str();
     // Size the overlay for this state (compact vs. streaming), then position it.
     let (width, height) = overlay_dimensions(state);
     if let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") {
         // Invalidate any delayed hide still in flight from a previous session
         // (see `hide_recording_overlay`).
-        OVERLAY_SHOW_GENERATION.fetch_add(1, Ordering::SeqCst);
+        note_overlay_shown(&OVERLAY_SHOW_GENERATION);
 
         #[cfg(target_os = "linux")]
         let shown_with_layer_shell = if LAYER_SHELL_ACTIVE.load(Ordering::SeqCst) {
@@ -632,82 +707,111 @@ fn show_overlay_state_on_main(app_handle: &AppHandle, state: &str) {
             );
         }
 
-        let _ = overlay_window.emit("show-overlay", state);
+        // The state and its sentence travel together: the overlay adopts the
+        // sentence only when it renders this state.
+        let _ = overlay_window.emit("show-overlay", &show);
     }
 }
 
 /// Notify the visible recording overlay that the input stream has delivered its
 /// first sample chunk. Audio feedback uses the same backend readiness signal,
 /// but this targeted event is skipped when overlays are disabled.
-pub fn emit_recording_ready(app_handle: &AppHandle) {
+pub fn emit_recording_ready(app_handle: &AppHandle, owner: OverlayOwner) {
     if !OVERLAY_ENABLED.load(Ordering::Relaxed) {
         return;
     }
 
     // Showing the overlay is also queued onto the main thread. Queue readiness
     // there as well so a very fast always-on stream cannot overtake show-overlay
-    // and then get reset back to the arming state by the frontend.
+    // and then get reset back to the arming state by the frontend, and drop
+    // readiness from an earlier session that no longer owns the overlay.
     let handle = app_handle.clone();
     let _ = app_handle.run_on_main_thread(move || {
-        let _ = handle.emit_to("recording_overlay", "recording-ready", ());
+        if !owner_admitted(Some(owner)) {
+            return;
+        }
+        let _ = handle.emit_to("recording_overlay", "recording-ready", owner);
     });
 }
 
 /// Shows the recording overlay window with fade-in animation
-pub fn show_recording_overlay(app_handle: &AppHandle) {
-    show_overlay_state(app_handle, "recording");
+pub fn show_recording_overlay(app_handle: &AppHandle, owner: OverlayOwner) {
+    show_overlay_state(app_handle, "recording", owner);
 }
 
 /// Shows the larger streaming overlay that displays live transcription text
-pub fn show_streaming_overlay(app_handle: &AppHandle) {
-    show_overlay_state(app_handle, "streaming");
+pub fn show_streaming_overlay(app_handle: &AppHandle, owner: OverlayOwner) {
+    show_overlay_state(app_handle, "streaming", owner);
 }
 
 /// Shows the transcribing overlay window
-pub fn show_transcribing_overlay(app_handle: &AppHandle) {
-    show_overlay_state(app_handle, "transcribing");
+pub fn show_transcribing_overlay(app_handle: &AppHandle, owner: OverlayOwner) {
+    show_overlay_state(app_handle, "transcribing", owner);
 }
 
 /// Shows the processing overlay window
-pub fn show_processing_overlay(app_handle: &AppHandle) {
-    show_overlay_state(app_handle, "processing");
+pub fn show_processing_overlay(app_handle: &AppHandle, owner: OverlayOwner) {
+    show_overlay_state(app_handle, "processing", owner);
 }
 
 /// Shows `notice` in place of the session's overlay and fades it after
 /// [`NOTICE_HOLD`] unless something newer has shown. With the overlay off, it
 /// still hides the session's overlay in case the setting changed mid-session.
-pub fn show_overlay_notice(app_handle: &AppHandle, notice: &Notice) {
+pub fn show_overlay_notice(app_handle: &AppHandle, notice: &Notice, owner: Option<OverlayOwner>) {
     if !OVERLAY_ENABLED.load(Ordering::Relaxed) {
-        hide_recording_overlay(app_handle);
+        match owner {
+            Some(owner) => hide_overlay_for(app_handle, owner),
+            None => hide_recording_overlay(app_handle),
+        }
         return;
     }
-    OVERLAY_SESSION_SHOWING.store(false, Ordering::SeqCst);
 
-    let state = notice_state(OVERLAY_SESSION_LIVE.load(Ordering::SeqCst));
     let handle = app_handle.clone();
     let notice = notice.clone();
     // On the main thread for the same reason as show_overlay_state.
     let _ = app_handle.run_on_main_thread(move || {
+        // A notice about a sentence that no longer owns the overlay must not
+        // cover the newer one; it is still raised in the app (see notices).
+        if !owner_admitted(owner) {
+            return;
+        }
+        OVERLAY_SESSION_SHOWING.store(false, Ordering::SeqCst);
+        let state = notice_state(OVERLAY_SESSION_LIVE.load(Ordering::SeqCst));
         let _ = handle.emit_to("recording_overlay", "overlay-notice", notice);
-        show_overlay_state_on_main(&handle, state);
+        // A notice has no cancel button: it names no sentence.
+        show_overlay_state_on_main(
+            &handle,
+            OverlayShow {
+                state: state.to_string(),
+                owner: None,
+            },
+        );
 
         let generation = OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst);
         OVERLAY_NOTICE_GENERATION.store(generation, Ordering::SeqCst);
         std::thread::spawn(move || {
             std::thread::sleep(NOTICE_HOLD);
-            if OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst) == generation {
-                hide_recording_overlay(&handle);
-            }
+            // Checked where shows are applied, so a show can't slip in
+            // between the check and the hide.
+            let main = handle.clone();
+            let _ = handle.run_on_main_thread(move || {
+                if OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst) == generation {
+                    hide_recording_overlay_on_main(&main);
+                }
+            });
         });
     });
 }
 
 /// Hides the notice early, unless a new session has replaced it.
 pub fn dismiss_overlay_notice(app_handle: &AppHandle) {
-    let shown = OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst);
-    if OVERLAY_NOTICE_GENERATION.load(Ordering::SeqCst) == shown {
-        hide_recording_overlay(app_handle);
-    }
+    let handle = app_handle.clone();
+    let _ = app_handle.run_on_main_thread(move || {
+        let shown = OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst);
+        if OVERLAY_NOTICE_GENERATION.load(Ordering::SeqCst) == shown {
+            hide_recording_overlay_on_main(&handle);
+        }
+    });
 }
 
 pub fn is_session_showing() -> bool {
@@ -780,9 +884,66 @@ static OVERLAY_SESSION_SHOWING: AtomicBool = AtomicBool::new(false);
 /// can't say: a model that doesn't stream gets the compact pill under Live too.
 static OVERLAY_SESSION_LIVE: AtomicBool = AtomicBool::new(false);
 
-/// Hides the recording overlay window with fade-out animation
+/// Hides the overlay for `owner`'s sentence, in order with its shows on the
+/// main thread, unless a newer recording has taken the overlay over by then
+/// (that recording's overlay stays).
+pub fn hide_overlay_for(app_handle: &AppHandle, owner: OverlayOwner) {
+    let handle = app_handle.clone();
+    let _ = app_handle.run_on_main_thread(move || {
+        if owner_admitted(Some(owner)) {
+            // This session still owns the overlay, so no newer show has been
+            // requested since: nothing to overrule.
+            OVERLAY_SESSION_SHOWING.store(false, Ordering::SeqCst);
+            hide_recording_overlay_on_main(&handle);
+        }
+    });
+}
+
+/// Hides the recording overlay window with fade-out animation. Applied on the
+/// main thread, in order with every show, so a show already being applied
+/// there can't land after it and keep a hidden overlay on screen.
 pub fn hide_recording_overlay(app_handle: &AppHandle) {
     OVERLAY_SESSION_SHOWING.store(false, Ordering::SeqCst);
+    let handle = app_handle.clone();
+    let _ = app_handle.run_on_main_thread(move || hide_recording_overlay_on_main(&handle));
+}
+
+fn note_overlay_shown(generation: &AtomicU64) -> u64 {
+    generation.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+fn complete_delayed_hide_on_main(
+    generation: &AtomicU64,
+    scheduled_at: u64,
+    hide: impl FnOnce(),
+) -> bool {
+    if generation.load(Ordering::SeqCst) != scheduled_at {
+        log::debug!("Skipping stale overlay hide: a newer session is showing the overlay");
+        return false;
+    }
+    hide();
+    true
+}
+
+fn spawn_delayed_hide(
+    generation: &'static AtomicU64,
+    scheduled_at: u64,
+    delay: Duration,
+    run_on_main: impl FnOnce(Box<dyn FnOnce() + Send>) + Send + 'static,
+    hide_window: impl FnOnce() + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        std::thread::sleep(delay);
+        run_on_main(Box::new(move || {
+            complete_delayed_hide_on_main(generation, scheduled_at, hide_window);
+        }));
+    })
+}
+
+/// `OVERLAY_SESSION_LIVE` is written only here and where a show is applied,
+/// both on the main thread; `OVERLAY_SESSION_SHOWING` is set by the caller
+/// that shows or hides, so the latest request wins.
+fn hide_recording_overlay_on_main(app_handle: &AppHandle) {
     OVERLAY_SESSION_LIVE.store(false, Ordering::SeqCst);
     // Always hide the overlay regardless of settings - if setting was changed while recording,
     // we still want to hide it properly
@@ -793,16 +954,22 @@ pub fn hide_recording_overlay(app_handle: &AppHandle) {
         // Emit event to trigger fade-out animation
         let _ = overlay_window.emit("hide-overlay", ());
         // Hide the window after a short delay to allow animation to complete,
-        // unless a newer session has shown the overlay again by then.
+        // unless a newer session has shown the overlay again by then. Checked
+        // on the main thread where shows run, so a show cannot slip in between
+        // the check and `hide()`.
+        let handle = app_handle.clone();
         let window_clone = overlay_window.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            if OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst) != scheduled_at {
-                log::debug!("Skipping stale overlay hide: a newer session is showing the overlay");
-                return;
-            }
-            let _ = window_clone.hide();
-        });
+        let _ = spawn_delayed_hide(
+            &OVERLAY_SHOW_GENERATION,
+            scheduled_at,
+            Duration::from_millis(300),
+            move |job| {
+                let _ = handle.run_on_main_thread(job);
+            },
+            move || {
+                let _ = window_clone.hide();
+            },
+        );
     }
 }
 
@@ -866,6 +1033,88 @@ pub fn emit_levels(app_handle: &AppHandle, levels: &[f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_hide_checked_on_main_thread_never_hides_a_newer_show() {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+
+        static TEST_GEN: AtomicU64 = AtomicU64::new(0);
+
+        let drain_main = |queue: &Arc<Mutex<VecDeque<Box<dyn FnOnce() + Send>>>>| {
+            while let Some(job) = queue.lock().unwrap().pop_front() {
+                job();
+            }
+        };
+
+        // Case 1 (QA repro): A shows and spawns delayed hide; the timer thread
+        // queues the main-thread hide, then B's show runs on the main thread
+        // before A's queued hide executes.
+        TEST_GEN.store(0, Ordering::SeqCst);
+        let main_queue: Arc<Mutex<VecDeque<Box<dyn FnOnce() + Send>>>> =
+            Arc::new(Mutex::new(VecDeque::new()));
+        let visible = Arc::new(AtomicBool::new(false));
+
+        note_overlay_shown(&TEST_GEN);
+        visible.store(true, Ordering::SeqCst);
+        let scheduled_at = TEST_GEN.load(Ordering::SeqCst);
+
+        let queue_for_a = Arc::clone(&main_queue);
+        let vis_for_a = Arc::clone(&visible);
+        let handle_a = spawn_delayed_hide(
+            &TEST_GEN,
+            scheduled_at,
+            Duration::ZERO,
+            move |job| queue_for_a.lock().unwrap().push_back(job),
+            move || vis_for_a.store(false, Ordering::SeqCst),
+        );
+        handle_a.join().unwrap();
+
+        // B's show runs on the main thread before A's queued hide drains.
+        note_overlay_shown(&TEST_GEN);
+        visible.store(true, Ordering::SeqCst);
+        drain_main(&main_queue);
+        assert!(visible.load(Ordering::SeqCst));
+
+        // Case 2: A's queued hide drains on the main thread first, then B shows.
+        TEST_GEN.store(0, Ordering::SeqCst);
+        visible.store(false, Ordering::SeqCst);
+        note_overlay_shown(&TEST_GEN);
+        visible.store(true, Ordering::SeqCst);
+        let scheduled_at = TEST_GEN.load(Ordering::SeqCst);
+
+        let queue_for_a = Arc::clone(&main_queue);
+        let vis_for_a = Arc::clone(&visible);
+        let handle_a = spawn_delayed_hide(
+            &TEST_GEN,
+            scheduled_at,
+            Duration::ZERO,
+            move |job| queue_for_a.lock().unwrap().push_back(job),
+            move || vis_for_a.store(false, Ordering::SeqCst),
+        );
+        handle_a.join().unwrap();
+        drain_main(&main_queue);
+        assert!(!visible.load(Ordering::SeqCst));
+
+        note_overlay_shown(&TEST_GEN);
+        visible.store(true, Ordering::SeqCst);
+        assert!(visible.load(Ordering::SeqCst));
+
+        // Case 3: No newer show runs, so A's delayed hide hides the window.
+        let scheduled_at = TEST_GEN.load(Ordering::SeqCst);
+        let queue_for_a = Arc::clone(&main_queue);
+        let vis_for_a = Arc::clone(&visible);
+        let handle_a = spawn_delayed_hide(
+            &TEST_GEN,
+            scheduled_at,
+            Duration::ZERO,
+            move |job| queue_for_a.lock().unwrap().push_back(job),
+            move || vis_for_a.store(false, Ordering::SeqCst),
+        );
+        handle_a.join().unwrap();
+        drain_main(&main_queue);
+        assert!(!visible.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn a_notice_keeps_the_size_of_its_session() {

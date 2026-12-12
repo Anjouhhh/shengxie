@@ -6,7 +6,7 @@
     "unloadModel": "卸载模型",
     "model": "模型",
     "quit": "退出",
-    "cancel": "取消",
+    "cancel": "全部取消",
     "secureInputWarning": "⚠ 快捷键被 Secure Input 阻止",
     "language": "语言",
     "autoLanguage": "自动",
@@ -352,7 +352,7 @@
           },
           "cancel": {
             "name": "取消快捷键",
-            "description": "用于取消当前录制的键盘快捷键。"
+            "description": "用于取消当前录制的快捷键。在 Windows 上，如果转录快捷键只有修饰键（例如默认的右 Alt），按 Esc 不会取消，Esc 会照常交给当前程序。在 Windows 上用其他转录快捷键时，Esc 只在声写确认它是单独按下时才取消：启动后，以及锁屏、睡眠、切换桌面或切到以管理员身份运行的窗口之后，左右两侧的 Shift、Ctrl、Alt、Win 每个都要被声写看到松开过一次。键盘缺少其中任何一个键（很多笔记本没有右 Win），或声写收不到它的松开时，Esc 可能一直不能取消，会照常交给当前程序。其他取消方式：浮窗上的 × 只取消浮窗正在显示的这一句（录下一句时只取消下一句，正在处理的上一句照常完成）；悬浮窗样式设为「无」时没有 ×。托盘的「全部取消」在声写忙时出现，取消录音中、等待中和处理中的所有句子。"
           },
           "transcribe_with_post_process": {
             "name": "后处理快捷键",
@@ -947,6 +947,8 @@
     },
     "noInputDeviceTitle": "未找到麦克风",
     "noInputDevice": "未检测到音频输入设备。请连接麦克风或耳机后重试。",
+    "previousSentenceProcessingTitle": "上一句还在处理",
+    "previousSentenceProcessing": "这次按键没有录音。请等上一句插入后再按快捷键。",
     "microphoneSilentTitle": "麦克风没有声音",
     "microphoneSilent": "麦克风只传来了静音。请检查它是否已静音，或在 设置 中选择其他麦克风。",
     "recordingFailedTitle": "录音启动失败",
@@ -989,7 +991,8 @@
   "overlay": {
     "transcribing": "正在转录...",
     "processing": "处理中...",
-    "loadingModel": "正在加载模型..."
+    "loadingModel": "正在加载模型...",
+    "cancelSentence": "取消这一句"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} 可能正在阻止 1 个快捷键",

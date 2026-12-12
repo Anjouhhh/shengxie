@@ -5,6 +5,7 @@ import "./RecordingOverlay.css";
 import { commands, events } from "@/bindings";
 import type {
   Notice,
+  OverlayOwner,
   StreamPhase,
   StreamPhaseEvent,
   StreamTextEvent,
@@ -23,6 +24,29 @@ type OverlayState =
   | "processing"
   | "notice"
   | "live_notice";
+
+// One show-overlay event: the state and the owner it shows (null for a
+// notice, which has no cancel button), sent together by the backend.
+type OverlayShow = { state: OverlayState; owner: OverlayOwner | null };
+type StreamText = Pick<StreamTextEvent, "committed" | "tentative">;
+type PendingShow = {
+  id: number;
+  owner: OverlayOwner | null;
+  reset: boolean;
+  captureReady: boolean;
+  streamText: StreamText;
+  phase: StreamPhase;
+  workKind: StreamWorkKind;
+};
+
+const sameOwner = (
+  a: OverlayOwner | null | undefined,
+  b: OverlayOwner | null | undefined,
+): boolean =>
+  a != null &&
+  b != null &&
+  a.session === b.session &&
+  a.sentence === b.sentence;
 
 const isNoticeState = (state: OverlayState) =>
   state === "notice" || state === "live_notice";
@@ -63,7 +87,7 @@ const RecordingOverlay: React.FC = () => {
   // it open after the load so it doesn't collapse and reopen when text arrives.
   const [loadNoticeShown, setLoadNoticeShown] = useState(false);
   const [levels, setLevels] = useState<number[]>(Array(WAVE_BARS).fill(0));
-  const [streamText, setStreamText] = useState<StreamTextEvent>({
+  const [streamText, setStreamText] = useState<StreamText>({
     committed: "",
     tentative: "",
   });
@@ -83,6 +107,16 @@ const RecordingOverlay: React.FC = () => {
   const [noticeWidth, setNoticeWidth] = useState<number>();
   const noticeProbeRef = useRef<HTMLSpanElement>(null);
   const fadeTimerRef = useRef<ReturnType<typeof setTimeout>>();
+  // The owner whose sentence this overlay currently renders. Each show-overlay
+  // carries the state and its owner in one payload, fixed by the backend where
+  // the state was produced; it is adopted only when that state renders, so the
+  // cancel button always names what is on screen and stream/ready events from
+  // any other owner are dropped. Without one the button does nothing, and the
+  // backend ignores a sentence that has moved on.
+  const [shownOwner, setShownOwner] = useState<OverlayOwner | null>(null);
+  const shownOwnerRef = useRef<OverlayOwner | null>(null);
+  const pendingShowRef = useRef<PendingShow | null>(null);
+  const overlayEventRef = useRef(0);
 
   const smoothedLevelsRef = useRef<number[]>(Array(16).fill(0));
   // Live-text scroll-back: the text region "sticks" to the newest line while the
@@ -99,45 +133,73 @@ const RecordingOverlay: React.FC = () => {
         setNotice(event.payload);
       });
 
-      const unlistenShow = await listen("show-overlay", async (event) => {
-        const overlayState = event.payload as OverlayState;
-        clearTimeout(fadeTimerRef.current);
-        if (!isNoticeState(overlayState)) setNotice(null);
-        // Reset synchronously before settings I/O. A fast microphone can emit
-        // recording-ready while the awaits below are in flight; resetting after
-        // them would overwrite that event and leave the overlay stuck arming.
-        if (overlayState === "recording" || overlayState === "streaming") {
-          setCaptureReady(false);
-          smoothedLevelsRef.current = Array(16).fill(0);
-          setLevels(Array(WAVE_BARS).fill(0));
-          setStreamText({ committed: "", tentative: "" });
-        }
+      const unlistenShow = await listen<OverlayShow>(
+        "show-overlay",
+        async (event) => {
+          const { state: overlayState, owner } = event.payload;
+          const shown = ++overlayEventRef.current;
+          const reset =
+            overlayState === "recording" || overlayState === "streaming";
+          // Buffer fast events for this incoming owner while settings load so
+          // a fast microphone's recording-ready is preserved without mutating
+          // the currently rendered sentence before this one takes the screen.
+          pendingShowRef.current = {
+            id: shown,
+            owner,
+            reset,
+            captureReady: false,
+            streamText: { committed: "", tentative: "" },
+            phase: "listening",
+            workKind: "transcribing",
+          };
 
-        await syncLanguageFromSettings();
-        // The Live panel flows downward from a top overlay and upward from a
-        // bottom one; read the placement so the layout can flip to match.
-        try {
-          const settings = await commands.getAppSettings();
-          if (settings.status === "ok") {
-            setPosition(
-              settings.data.overlay_position === "top" ? "top" : "bottom",
-            );
+          await syncLanguageFromSettings();
+          // The Live panel flows downward from a top overlay and upward from a
+          // bottom one; read the placement so the layout can flip to match.
+          try {
+            const settings = await commands.getAppSettings();
+            if (settings.status === "ok") {
+              setPosition(
+                settings.data.overlay_position === "top" ? "top" : "bottom",
+              );
+            }
+          } catch {
+            // Keep the previous/default placement if settings can't be read.
           }
-        } catch {
-          // Keep the previous/default placement if settings can't be read.
-        }
-        setState(overlayState);
-        if (overlayState === "streaming") {
-          setPhase("listening");
-          setWorkKind("transcribing");
-          setElapsed(0);
-          setLoadNoticeShown(false);
-          setSession((s) => s + 1); // remount the card fresh for this session
-        }
-        setIsVisible(true);
-      });
+          // A newer show or a hide came while the settings were read: it owns
+          // the overlay and its button now.
+          if (shown !== overlayEventRef.current) return;
+          const pending = pendingShowRef.current;
+          pendingShowRef.current = null;
+          clearTimeout(fadeTimerRef.current);
+          if (!isNoticeState(overlayState)) setNotice(null);
+          shownOwnerRef.current = owner;
+          setShownOwner(owner);
+          setState(overlayState);
+          if (reset && pending) {
+            smoothedLevelsRef.current = Array(16).fill(0);
+            setLevels(Array(WAVE_BARS).fill(0));
+            setCaptureReady(pending.captureReady);
+            setStreamText(pending.streamText);
+            if (overlayState === "streaming") {
+              setPhase(pending.phase);
+              setWorkKind(pending.workKind);
+              setElapsed(0);
+              setLoadNoticeShown(false);
+              setSession((s) => s + 1); // remount the card fresh for this session
+            }
+          } else {
+            setCaptureReady(false);
+          }
+          setIsVisible(true);
+        },
+      );
 
       const unlistenHide = await listen("hide-overlay", () => {
+        overlayEventRef.current += 1;
+        pendingShowRef.current = null;
+        shownOwnerRef.current = null;
+        setShownOwner(null);
         setIsVisible(false);
         setCaptureReady(false);
         // A notice keeps rendering while it fades. Dropping the transcript here
@@ -149,10 +211,20 @@ const RecordingOverlay: React.FC = () => {
         }, OVERLAY_FADE_MS);
       });
 
-      const unlistenReady = await listen("recording-ready", () => {
-        setElapsed(0);
-        setCaptureReady(true);
-      });
+      const unlistenReady = await listen<OverlayOwner>(
+        "recording-ready",
+        (event) => {
+          if (sameOwner(event.payload, shownOwnerRef.current)) {
+            setElapsed(0);
+            setCaptureReady(true);
+          } else if (
+            pendingShowRef.current?.reset &&
+            sameOwner(event.payload, pendingShowRef.current.owner)
+          ) {
+            pendingShowRef.current.captureReady = true;
+          }
+        },
+      );
 
       const unlistenLevel = await listen<number[]>("mic-level", (event) => {
         const newLevels = event.payload as number[];
@@ -167,13 +239,29 @@ const RecordingOverlay: React.FC = () => {
       });
 
       const unlistenStream = await events.streamTextEvent.listen((event) => {
-        setStreamText(event.payload);
+        const { owner, committed, tentative } = event.payload;
+        if (sameOwner(owner, shownOwnerRef.current)) {
+          setStreamText({ committed, tentative });
+        } else if (
+          pendingShowRef.current?.reset &&
+          sameOwner(owner, pendingShowRef.current.owner)
+        ) {
+          pendingShowRef.current.streamText = { committed, tentative };
+        }
       });
 
       const unlistenPhase = await events.streamPhaseEvent.listen((event) => {
-        const payload: StreamPhaseEvent = event.payload;
-        setPhase(payload.phase);
-        if (payload.kind) setWorkKind(payload.kind);
+        const { owner, phase: nextPhase, kind } = event.payload;
+        if (sameOwner(owner, shownOwnerRef.current)) {
+          setPhase(nextPhase);
+          if (kind) setWorkKind(kind);
+        } else if (
+          pendingShowRef.current?.reset &&
+          sameOwner(owner, pendingShowRef.current.owner)
+        ) {
+          pendingShowRef.current.phase = nextPhase;
+          if (kind) pendingShowRef.current.workKind = kind;
+        }
       });
 
       // The backend ends every `loading_started` with exactly one of completed
@@ -217,7 +305,22 @@ const RecordingOverlay: React.FC = () => {
       };
     };
 
-    setupEventListeners();
+    let disposed = false;
+    let cleanup: (() => void) | undefined;
+    setupEventListeners().then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        cleanup = fn;
+      }
+    });
+
+    return () => {
+      disposed = true;
+      cleanup?.();
+      clearTimeout(modelLoadTimerRef.current);
+      clearTimeout(fadeTimerRef.current);
+    };
   }, []);
 
   // Elapsed capture timer starts only once microphone samples are flowing.
@@ -296,8 +399,12 @@ const RecordingOverlay: React.FC = () => {
   const cancelBtn = (
     <button
       className="sx"
-      aria-label={t("tray.cancel")}
-      onClick={() => commands.cancelOperation()}
+      aria-label={t("overlay.cancelSentence")}
+      title={t("overlay.cancelSentence")}
+      onClick={() => {
+        const sentence = shownOwner?.sentence ?? null;
+        if (sentence !== null) commands.cancelSentence(sentence);
+      }}
     >
       <svg viewBox="0 0 16 16" aria-hidden="true">
         <path

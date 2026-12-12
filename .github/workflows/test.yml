@@ -7,12 +7,14 @@ on:
       - "src-tauri/**"
       - "crates/shengxie-core/**"
       - "src/**"
+      - "qa/windows/esc-reregistration/**"
       - ".github/workflows/test.yml"
   pull_request:
     paths:
       - "src-tauri/**"
       - "crates/shengxie-core/**"
       - "src/**"
+      - "qa/windows/esc-reregistration/**"
       - ".github/workflows/test.yml"
 
 concurrency:
@@ -44,6 +46,15 @@ jobs:
       - name: Test pure Rust policies
         working-directory: crates/shengxie-core
         run: cargo test --locked
+
+  windows-escape:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - name: Test the production Windows Escape hook across cancel registration with injected input
+        shell: pwsh
+        run: cargo run --locked --manifest-path qa/windows/esc-reregistration/Cargo.toml
 
   rust-tests:
     runs-on: ubuntu-24.04

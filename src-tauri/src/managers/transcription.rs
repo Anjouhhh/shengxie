@@ -73,6 +73,7 @@ pub struct ModelStateEvent {
 /// volatile suffix the model may still rewrite.
 #[derive(Clone, Debug, Serialize, Deserialize, Type, tauri_specta::Event)]
 pub struct StreamTextEvent {
+    pub owner: overlay::OverlayOwner,
     pub committed: String,
     pub tentative: String,
 }
@@ -100,6 +101,7 @@ pub enum StreamWorkKind {
 /// Emitted to switch the streaming overlay to a working spinner.
 #[derive(Clone, Debug, Serialize, Deserialize, Type, tauri_specta::Event)]
 pub struct StreamPhaseEvent {
+    pub owner: overlay::OverlayOwner,
     pub phase: StreamPhase,
     /// Present only when `phase` is `Working`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -137,6 +139,10 @@ pub struct StreamRouter {
     /// True while a stream is pending or active (channel is open). The audio
     /// callback checks this first to avoid the mutex lock when no stream runs.
     open: Arc<AtomicBool>,
+    /// Set when the recording feeding the stream has stopped, before its
+    /// finalize takes the route: frames of a recording started meanwhile
+    /// (RAK-16) must not reach the earlier sentence's decode.
+    sealed: AtomicBool,
 }
 
 /// One streaming worker's command channel.
@@ -152,6 +158,7 @@ impl StreamRouter {
         Self {
             route: Mutex::new(None),
             open: Arc::new(AtomicBool::new(false)),
+            sealed: AtomicBool::new(false),
         }
     }
 
@@ -165,6 +172,7 @@ impl StreamRouter {
             tx,
             cancelled: Arc::clone(&cancelled),
         });
+        self.sealed.store(false, Ordering::SeqCst);
         self.open.store(true, Ordering::Relaxed);
         (rx, cancelled)
     }
@@ -186,12 +194,18 @@ impl StreamRouter {
     /// Forward a 16 kHz frame to the active streaming worker. Cheap no-op (a
     /// single relaxed atomic load) when no stream is pending.
     pub fn feed(&self, frame: &[f32]) {
-        if !self.open.load(Ordering::Relaxed) {
+        if !self.open.load(Ordering::Relaxed) || self.sealed.load(Ordering::SeqCst) {
             return;
         }
         if let Some(route) = self.route.lock().unwrap().as_ref() {
             let _ = route.tx.send(StreamCmd::Feed(frame.to_vec()));
         }
+    }
+
+    /// Stop forwarding frames to the current stream; its finalize or cancel
+    /// still takes the route as before.
+    fn seal(&self) {
+        self.sealed.store(true, Ordering::SeqCst);
     }
 
     /// Whether a stream is pending or active.
@@ -842,7 +856,7 @@ impl TranscriptionManager {
     /// worker idles until finalize/cancel and reports `None` so the caller
     /// falls back to batch transcription. Frames sent before the decode begins
     /// queue on the channel and are not lost.
-    pub fn start_stream(&self) {
+    pub fn start_stream(&self, owner: overlay::OverlayOwner) {
         if self.router.is_open() || self.active_stream_worker.load(Ordering::Acquire) != 0 {
             warn!("start_stream called while a stream worker is already active");
             return;
@@ -860,7 +874,7 @@ impl TranscriptionManager {
         self.stream_active.store(false, Ordering::Release);
 
         let manager = self.clone();
-        thread::spawn(move || manager.run_stream_worker(rx, cancelled, worker_id));
+        thread::spawn(move || manager.run_stream_worker(rx, cancelled, worker_id, owner));
     }
 
     fn run_stream_worker(
@@ -868,6 +882,7 @@ impl TranscriptionManager {
         rx: mpsc::Receiver<StreamCmd>,
         cancelled: Arc<AtomicBool>,
         worker_id: u64,
+        owner: overlay::OverlayOwner,
     ) {
         let _worker = StreamWorkerGuard {
             worker_id,
@@ -913,7 +928,7 @@ impl TranscriptionManager {
             ModelTraits::of(&info),
             get_settings(&self.app_handle).long_form_chunking,
         );
-        let Some(mut session) = LiveSession::begin(self, mode, &info, &model_id) else {
+        let Some(mut session) = LiveSession::begin(self, mode, &info, &model_id, owner) else {
             // Nothing to decode live: the recording is transcribed in batch.
             self.router.clear();
             drain_until_finalize(rx);
@@ -972,6 +987,13 @@ impl TranscriptionManager {
         }
     }
 
+    /// The recording feeding the live decode has stopped: frames recorded
+    /// after this point (a sentence started while this one is processing,
+    /// RAK-16) never reach it. Its finalize or cancel follows as usual.
+    pub fn seal_live_feed(&self) {
+        self.router.seal();
+    }
+
     /// Abandon any live decode without producing text (e.g. on cancel). A
     /// chunk already decoding finishes; audio queued behind it is dropped.
     pub fn cancel_stream(&self) {
@@ -991,12 +1013,19 @@ impl TranscriptionManager {
     }
 
     /// Emit a working-phase event to the streaming overlay (spinner + label).
-    pub fn emit_stream_working(&self, kind: StreamWorkKind) {
-        let _ = StreamPhaseEvent {
-            phase: StreamPhase::Working,
-            kind: Some(kind),
-        }
-        .emit(&self.app_handle);
+    pub fn emit_stream_working(&self, owner: overlay::OverlayOwner, kind: StreamWorkKind) {
+        let handle = self.app_handle.clone();
+        let _ = self.app_handle.run_on_main_thread(move || {
+            if !overlay::owner_admitted(Some(owner)) {
+                return;
+            }
+            let _ = StreamPhaseEvent {
+                owner,
+                phase: StreamPhase::Working,
+                kind: Some(kind),
+            }
+            .emit(&handle);
+        });
     }
 
     /// Transcribe a whole clip in batch: a re-transcribed history entry, or
@@ -1615,12 +1644,23 @@ fn agreed(mut detected: impl Iterator<Item = Option<String>>) -> Option<String> 
         .filter(|first| detected.all(|language| language.as_ref() == Some(first)))
 }
 
-fn emit_stream_text(app_handle: &AppHandle, committed: &str, tentative: &str) {
-    let _ = StreamTextEvent {
+fn emit_stream_text(
+    app_handle: &AppHandle,
+    owner: overlay::OverlayOwner,
+    committed: &str,
+    tentative: &str,
+) {
+    let handle = app_handle.clone();
+    let event = StreamTextEvent {
+        owner,
         committed: committed.to_string(),
         tentative: tentative.to_string(),
-    }
-    .emit(app_handle);
+    };
+    let _ = app_handle.run_on_main_thread(move || {
+        if overlay::owner_admitted(Some(owner)) {
+            let _ = event.emit(&handle);
+        }
+    });
 }
 
 fn lock_perf(perf: &Mutex<StreamPerf>) -> MutexGuard<'_, StreamPerf> {

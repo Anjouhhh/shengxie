@@ -1,8 +1,10 @@
 use crate::actions::ACTION_MAP;
 use crate::managers::audio::AudioRecordingManager;
+use crate::managers::transcription::TranscriptionManager;
 use crate::settings::ShortcutActivation;
 use log::{debug, error, warn};
 use serde::{Deserialize, Serialize};
+use shengxie_core::dictation_queue::{press_while_busy, PressWhileBusy};
 use specta::Type;
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
@@ -49,8 +51,7 @@ enum PttAction {
 
 /// A key-up deferred by `RELEASE_GRACE` so a synthesized X11 auto-repeat
 /// press can cancel it (#1539). When the grace elapses the hold is resolved
-/// by [`CoordinatorState::finish_hold`] (recording) or
-/// [`CoordinatorState::finish_pending_hold`] (press remembered while busy).
+/// by [`CoordinatorState::finish_hold`].
 struct PendingRelease {
     binding_id: String,
     hotkey_string: String,
@@ -63,42 +64,6 @@ struct PendingRelease {
     hold_threshold: Duration,
 }
 
-/// A press that arrived while the pipeline was still busy processing the
-/// previous transcription. Toggle-style triggers (SIGUSR2, CLI flags, some
-/// pedal setups) flip state on every edge, so dropping a busy press desyncs
-/// the parity: the next edge starts a recording nobody will ever stop.
-struct PendingPress {
-    binding_id: String,
-    hotkey_string: String,
-    /// The real key-down time, so a hold that straddles the drain is still
-    /// measured from when the user pressed, not from when recording began.
-    pressed_at: Instant,
-    /// The recording will start locked on when the pipeline drains: set from
-    /// the start for toggle, and for hold-or-toggle once the key came back up
-    /// within the threshold (a tap). An unlocked pending press is a key we
-    /// believe is still held.
-    locked: bool,
-}
-
-impl PendingPress {
-    fn remembered(&self) -> Remembered {
-        if self.locked {
-            Remembered::Locked
-        } else {
-            Remembered::Held
-        }
-    }
-}
-
-/// What kind of press is already waiting for the pipeline to drain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Remembered {
-    /// The key is still down as far as we know.
-    Held,
-    /// A toggle press or a classified tap: it will start a locked session.
-    Locked,
-}
-
 /// Bookkeeping for the key press that started the current recording.
 struct Hold {
     pressed_at: Instant,
@@ -108,51 +73,16 @@ struct Hold {
     locked: bool,
 }
 
-/// What to do with an input that arrives while the pipeline is busy
-/// (`Stage::Processing`). `remembered` is the press for the same binding
-/// already waiting for the pipeline to drain, if any.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BusyAction {
-    /// Ignore the input entirely.
-    Ignore,
-    /// Remember the press; start recording when the pipeline finishes.
-    Remember,
-    /// This press cancels a previously remembered press: two presses during
-    /// one busy window net to no-op, exactly as a press stops a locked
-    /// session once recording.
-    Forget,
-}
-
-fn classify_busy_input(
-    is_pressed: bool,
-    mode: ShortcutActivation,
-    remembered: Option<Remembered>,
-) -> BusyAction {
-    use ShortcutActivation::*;
-    match (mode, is_pressed, remembered) {
-        // Toggle: presses alternate remember/forget to preserve parity.
-        (Toggle, true, Some(_)) => BusyAction::Forget,
-        (Toggle, true, None) => BusyAction::Remember,
-        // Toggle mode ignores releases.
-        (Toggle, false, _) => BusyAction::Ignore,
-        // Hold modes: a press while busy means the user is holding the key —
-        // start as soon as the pipeline drains. A press on a queued tap stops
-        // it (parity); a press while the key is already down is a repeat.
-        (PushToTalk | HoldOrToggle, true, None) => BusyAction::Remember,
-        (PushToTalk | HoldOrToggle, true, Some(Remembered::Locked)) => BusyAction::Forget,
-        (PushToTalk | HoldOrToggle, true, Some(Remembered::Held)) => BusyAction::Ignore,
-        // Releases of a held pending press are deferred by the grace window
-        // before reaching here and resolved by `finish_pending_hold`; any
-        // other release (no press remembered, or already locked) is noise.
-        (PushToTalk | HoldOrToggle, false, _) => BusyAction::Ignore,
-    }
-}
-
 /// Pipeline lifecycle.
 #[derive(Debug, PartialEq, Eq)]
 enum Stage {
+    /// Not recording, nothing being processed.
     Idle,
+    /// Recording. Earlier sentences may still be processing (the new one
+    /// then waits its turn once it stops).
     Recording(String), // binding_id
+    /// Not recording; one or more stopped sentences are still being
+    /// transcribed or inserted.
     Processing,
 }
 
@@ -201,14 +131,31 @@ enum Effect {
     Stop {
         binding_id: String,
         hotkey_string: String,
+        /// This sentence's place in line; see `dictation_turns`.
+        ticket: u64,
     },
+    /// A press while the queue is full: say the previous sentence is still
+    /// being processed. The microphone stays closed.
+    RefuseBusy { binding_id: String },
 }
 
 /// Commands processed sequentially by the coordinator thread.
 enum Command {
     Input(InputEvent),
-    Cancel { recording_was_active: bool },
-    ProcessingFinished,
+    Cancel,
+    CancelShortcut {
+        pressed: bool,
+    },
+    #[cfg(windows)]
+    WindowsEscapePress,
+    ProcessingFinished {
+        ticket: u64,
+    },
+    /// The overlay's "cancel this sentence" button, naming the sentence the
+    /// overlay showed when it was clicked.
+    CancelSentence {
+        sentence: u64,
+    },
 }
 
 /// Decide whether a key-up should be deferred (so auto-repeat can cancel it)
@@ -216,7 +163,7 @@ enum Command {
 /// release currently ends the session: true for push-to-talk and for an
 /// unlocked hold-or-toggle session, false for toggle and a locked session.
 /// `held_binding` is the binding whose key we believe is down — the one
-/// recording, or the one remembered while the pipeline is busy.
+/// recording.
 fn classify_ptt_event(
     pending_release_binding: Option<&str>,
     is_pressed: bool,
@@ -242,9 +189,9 @@ fn classify_ptt_event(
 }
 
 /// Pure lifecycle state machine: owns every transition decision (release
-/// grace, hold-vs-tap classification, debounce, busy-pipeline
-/// remember/forget, cancel, drain). Produces [`Effect`]s instead of touching
-/// the app, so unit tests exercise the real production logic.
+/// grace, hold-vs-tap classification, debounce, the busy-pipeline queue,
+/// cancel, drain). Produces [`Effect`]s instead of touching the app, so unit
+/// tests exercise the real production logic.
 ///
 /// All three activation modes run through one machine. A recording starts on
 /// key-down in every mode; what differs is how it ends:
@@ -253,23 +200,71 @@ fn classify_ptt_event(
 /// * toggle — releases are ignored, the next press stops (locked from the start)
 /// * hold-or-toggle — a release after a long hold stops; a release after a
 ///   short tap locks the session, and the next press stops
+///
+/// A press while earlier sentences are still being transcribed or inserted
+/// records the new sentence at once (Shengxie, RAK-16). Upstream Handy only
+/// remembered the press and opened the microphone after the drain, so a
+/// sentence spoken meanwhile was lost. The stopped sentence then waits its
+/// turn (`dictation_turns`); at most `QUEUE_LIMIT` waits behind the one in
+/// progress, and a press beyond that is refused with a notice.
 struct CoordinatorState {
+    // Latched at Start and shared with the action so a recording started
+    // behind another sentence never acquires a live stream of its own.
+    queued_recording: bool,
+    cancel_key_armed: bool,
+    cancel_key_down: bool,
+    unload_after_discard: bool,
     stage: Stage,
     hold: Option<Hold>,
     last_press: Option<Instant>,
     pending_release: Option<PendingRelease>,
-    pending_press: Option<PendingPress>,
+    /// Tickets of stopped sentences not yet finished, oldest first.
+    in_flight: Vec<u64>,
+    /// Older tickets may still be draining, but a full cancel already took effect.
+    cancelled_before: u64,
+    /// The next ticket. Never reused, also across a panic reset, so a late
+    /// finish from before the reset can't be taken for a newer sentence.
+    next_ticket: u64,
+    /// Ticket reserved for the take being recorded, from its start. It names
+    /// the sentence on the overlay before it stops and keeps naming it after.
+    recording_ticket: Option<u64>,
+    /// The sentence whose overlay and tray state are showing, if any. Only
+    /// that sentence can be cancelled from the overlay, so a click on an
+    /// overlay that has since moved on never reaches another sentence.
+    ui_owner: Option<u64>,
+    /// Stopped sentences cancelled one by one (the overlay's button while an
+    /// earlier sentence still runs), until their pipelines report back.
+    withdrawn: Vec<u64>,
 }
 
 impl CoordinatorState {
     fn new() -> Self {
+        Self::starting_at(1)
+    }
+
+    fn starting_at(next_ticket: u64) -> Self {
         Self {
+            queued_recording: false,
+            cancel_key_armed: false,
+            cancel_key_down: false,
+            unload_after_discard: false,
             stage: Stage::Idle,
             hold: None,
             last_press: None,
             pending_release: None,
-            pending_press: None,
+            in_flight: Vec::new(),
+            cancelled_before: next_ticket,
+            next_ticket,
+            recording_ticket: None,
+            ui_owner: None,
+            withdrawn: Vec::new(),
         }
+    }
+
+    /// Back to a fresh state after a panicking effect, keeping the ticket
+    /// counter.
+    fn reset(&mut self) {
+        *self = Self::starting_at(self.next_ticket);
     }
 
     /// Deadline of the deferred release, if any — drives `recv_timeout`.
@@ -277,16 +272,28 @@ impl CoordinatorState {
         self.pending_release.as_ref().map(|p| p.deadline)
     }
 
-    /// Whether the current session (recording, or remembered for the drain)
-    /// outlives the key, so releases are ignored and the next press ends it.
+    /// Whether the current recording outlives the key, so releases are
+    /// ignored and the next press ends it.
     fn is_locked(&self) -> bool {
         self.hold.as_ref().is_some_and(|h| h.locked)
-            || self.pending_press.as_ref().is_some_and(|p| p.locked)
     }
 
     /// A recording is running and outlives its key (a tap, or toggle mode).
     fn is_recording_locked(&self) -> bool {
-        matches!(self.stage, Stage::Recording(_)) && self.hold.as_ref().is_some_and(|h| h.locked)
+        matches!(self.stage, Stage::Recording(_)) && self.is_locked()
+    }
+
+    /// The stage once no recording runs: processing while sentences remain.
+    fn settle(&mut self) {
+        self.queued_recording = false;
+        self.hold = None;
+        self.recording_ticket = None;
+        self.stage = if self.in_flight.is_empty() {
+            self.disarm_cancel_key();
+            Stage::Idle
+        } else {
+            Stage::Processing
+        };
     }
 
     fn on_input(&mut self, input: InputEvent, now: Instant) -> Option<Effect> {
@@ -296,8 +303,7 @@ impl CoordinatorState {
             .map(|pending| pending.binding_id.as_str());
         let held_binding = match &self.stage {
             Stage::Recording(id) => Some(id.as_str()),
-            Stage::Processing => self.pending_press.as_ref().map(|p| p.binding_id.as_str()),
-            Stage::Idle => None,
+            Stage::Processing | Stage::Idle => None,
         };
         let hold_to_talk = input.mode != ShortcutActivation::Toggle && !self.is_locked();
 
@@ -340,49 +346,6 @@ impl CoordinatorState {
             self.last_press = Some(now);
         }
 
-        // A busy pipeline can't accept lifecycle changes now: classify the
-        // input against any already-remembered press instead of dropping it
-        // silently.
-        if let Stage::Processing = self.stage {
-            // Only one press can be remembered. Once a binding has claimed it,
-            // inputs for a different binding are ignored — the same rule as a
-            // different binding pressed while recording — rather than silently
-            // replacing the remembered press and breaking its parity.
-            if let Some(pending) = &self.pending_press {
-                if pending.binding_id != input.binding_id {
-                    debug!(
-                        "Ignoring input for '{}': '{}' is already pending",
-                        input.binding_id, pending.binding_id
-                    );
-                    return None;
-                }
-            }
-            let remembered = self.pending_press.as_ref().map(|p| p.remembered());
-            match classify_busy_input(input.is_pressed, input.mode, remembered) {
-                BusyAction::Remember => {
-                    debug!(
-                        "Remembering press for '{}': pipeline busy",
-                        input.binding_id
-                    );
-                    self.pending_press = Some(PendingPress {
-                        // Toggle never ends on a release: locked from the start.
-                        locked: input.mode == ShortcutActivation::Toggle,
-                        binding_id: input.binding_id,
-                        hotkey_string: input.hotkey_string,
-                        pressed_at: now,
-                    });
-                }
-                BusyAction::Forget => {
-                    debug!("Forgetting remembered press for '{}'", input.binding_id);
-                    self.pending_press = None;
-                }
-                BusyAction::Ignore => {
-                    debug!("Ignoring input for '{}': pipeline busy", input.binding_id);
-                }
-            }
-            return None;
-        }
-
         if input.is_pressed {
             match &self.stage {
                 Stage::Idle => {
@@ -394,6 +357,29 @@ impl CoordinatorState {
                         now,
                         locked,
                     ));
+                }
+                Stage::Processing => {
+                    return Some(match press_while_busy(self.in_flight.len()) {
+                        PressWhileBusy::Record => {
+                            debug!(
+                                "Recording '{}' while {} earlier sentence(s) finish",
+                                input.binding_id,
+                                self.in_flight.len()
+                            );
+                            let locked = input.mode == ShortcutActivation::Toggle;
+                            self.begin_recording(input.binding_id, input.hotkey_string, now, locked)
+                        }
+                        PressWhileBusy::RefuseQueueFull => {
+                            debug!(
+                                "Refusing press for '{}': {} sentences already waiting",
+                                input.binding_id,
+                                self.in_flight.len()
+                            );
+                            Effect::RefuseBusy {
+                                binding_id: input.binding_id,
+                            }
+                        }
+                    });
                 }
                 Stage::Recording(id) if id == &input.binding_id => {
                     // A locked session ends on the next press. In toggle mode
@@ -424,8 +410,7 @@ impl CoordinatorState {
     }
 
     /// The `RELEASE_GRACE` window elapsed with no cancelling press arriving:
-    /// resolve the deferred release against whatever that binding's key was
-    /// holding — the live recording, or a press remembered while busy.
+    /// resolve the deferred release against the live recording.
     fn on_grace_expired(&mut self) -> Option<Effect> {
         let pending = self.pending_release.take()?;
         match &self.stage {
@@ -435,41 +420,7 @@ impl CoordinatorState {
                 pending.released_at,
                 pending.hold_threshold,
             ),
-            Stage::Processing => {
-                self.finish_pending_hold(&pending);
-                None
-            }
             _ => None,
-        }
-    }
-
-    /// A press remembered while the pipeline was busy has been released for
-    /// real, still before the drain. A completed hold has nothing left to
-    /// start; a tap queues a locked session so the drain starts it — the
-    /// same hold-vs-tap rule as [`CoordinatorState::finish_hold`].
-    fn finish_pending_hold(&mut self, release: &PendingRelease) {
-        let Some(pending) = self
-            .pending_press
-            .as_mut()
-            .filter(|p| p.binding_id == release.binding_id)
-        else {
-            return;
-        };
-        let held = release
-            .released_at
-            .saturating_duration_since(pending.pressed_at);
-        if held < release.hold_threshold {
-            debug!(
-                "Tap ({held:?}) for '{}' while busy: will start locked on when the pipeline drains",
-                release.binding_id
-            );
-            pending.locked = true;
-        } else {
-            debug!(
-                "Forgetting remembered press for '{}': released after a {held:?} hold while busy",
-                release.binding_id
-            );
-            self.pending_press = None;
         }
     }
 
@@ -500,49 +451,158 @@ impl CoordinatorState {
         None
     }
 
-    fn on_cancel(&mut self, recording_was_active: bool) {
+    /// Classify on the same thread as Start/Stop, not from the keyboard
+    /// thread's potentially stale snapshot of the microphone or queue.
+    fn on_cancel(&mut self, source: CancelSource) -> CancelScope {
         self.pending_release = None;
-        // An explicit cancel abandons any remembered start too — the user
-        // asked for silence, not a deferred recording.
-        self.pending_press = None;
-        // Don't reset during processing — wait for the pipeline to finish.
-        if !matches!(self.stage, Stage::Processing)
-            && (recording_was_active || matches!(self.stage, Stage::Recording(_)))
+        if matches!(self.stage, Stage::Recording(_)) {
+            let discard_only = source == CancelSource::Shortcut && self.queued_recording;
+            self.settle();
+            if discard_only {
+                // The earlier FinishGuard may have skipped unload while this
+                // take was still recording, even if its finish is already queued.
+                self.unload_after_discard = !self.in_flight.is_empty();
+                // The UI belonged to the discarded take; see `hand_back_ui`.
+                self.ui_owner = None;
+                self.disarm_if_no_cancellable_work();
+                return CancelScope::QueuedRecording;
+            }
+        }
+        self.unload_after_discard = false;
+        self.cancelled_before = self.next_ticket;
+        self.ui_owner = None;
+        self.disarm_cancel_key();
+        CancelScope::All
+    }
+
+    /// The overlay's button for `sentence`, the sentence it showed when
+    /// clicked. A sentence that no longer owns the overlay (a click that
+    /// arrives late, a second click) cancels nothing. Otherwise only that
+    /// sentence goes while an earlier one is still running: a queued take is
+    /// discarded, a stopped one waiting behind the earlier one is withdrawn.
+    /// With nothing earlier running it is the whole dictation, cancelled as
+    /// before.
+    fn on_cancel_sentence(&mut self, sentence: u64) -> CancelScope {
+        if self.ui_owner != Some(sentence) {
+            return CancelScope::Ignored;
+        }
+        if matches!(self.stage, Stage::Recording(_)) && self.recording_ticket == Some(sentence) {
+            if self.queued_recording {
+                // Same scoped discard as the cancel shortcut.
+                return self.on_cancel(CancelSource::Shortcut);
+            }
+            return self.on_cancel(CancelSource::Explicit);
+        }
+        if !self.is_live(sentence) {
+            return CancelScope::Ignored;
+        }
+        if self
+            .in_flight
+            .iter()
+            .any(|&t| t < sentence && self.is_live(t))
         {
-            self.stage = Stage::Idle;
-            self.hold = None;
+            // The executor withdraws it only if it is really still waiting;
+            // see `on_withdrawn`.
+            return CancelScope::QueuedSentence(sentence);
+        }
+        self.on_cancel(CancelSource::Explicit)
+    }
+
+    /// The executor took the waiting `sentence` out of line.
+    fn on_withdrawn(&mut self, sentence: u64) {
+        self.withdrawn.push(sentence);
+        self.ui_owner = None;
+        self.disarm_if_no_cancellable_work();
+    }
+
+    /// After a discard or withdrawal: the surviving sentence whose overlay
+    /// and tray were put back (`None` when it had already ended) owns them.
+    fn hand_back_ui(&mut self, restored: Option<u64>) {
+        self.ui_owner = restored.filter(|&t| self.is_live(t));
+    }
+
+    /// A stopped sentence that is still running and not cancelled.
+    fn is_live(&self, ticket: u64) -> bool {
+        ticket >= self.cancelled_before
+            && self.in_flight.contains(&ticket)
+            && !self.withdrawn.contains(&ticket)
+    }
+
+    /// The sentence that gets the overlay and tray back after a later one
+    /// was discarded or withdrawn: the newest one still running.
+    fn survivor(&self) -> Option<u64> {
+        self.in_flight
+            .iter()
+            .copied()
+            .filter(|&t| self.is_live(t))
+            .max()
+    }
+
+    fn disarm_cancel_key(&mut self) {
+        // Unregistration can lose key-up; do not carry the latch into a new take.
+        self.cancel_key_armed = false;
+        self.cancel_key_down = false;
+    }
+
+    fn disarm_if_no_cancellable_work(&mut self) {
+        if !self.in_flight.iter().any(|&ticket| self.is_live(ticket)) {
+            self.disarm_cancel_key();
         }
     }
 
-    fn on_processing_finished(&mut self) -> Option<Effect> {
-        // Only a pipeline the coordinator is waiting on ends the processing
-        // stage. After a panicked stop the state was reset to Idle; a late
-        // finish from that pipeline must not end a newer recording (#2408).
-        if self.stage != Stage::Processing {
-            debug!("Ignoring pipeline finish: not processing");
-            return None;
+    #[cfg(any(windows, test))]
+    fn accepts_non_repeating_cancel_press(&self) -> bool {
+        self.cancel_key_armed
+    }
+
+    fn on_cancel_key(&mut self, pressed: bool) -> bool {
+        // Ignore late edges after full cancel or drain, while the backend
+        // finishes unregistering the shortcut asynchronously.
+        if !self.cancel_key_armed {
+            return false;
         }
-        self.stage = Stage::Idle;
-        self.hold = None;
-        let pending = self.pending_press.take()?;
-        debug!(
-            "Pipeline drained; starting remembered press for '{}'",
-            pending.binding_id
-        );
-        Some(self.begin_recording(
-            pending.binding_id,
-            pending.hotkey_string,
-            pending.pressed_at,
-            pending.locked,
-        ))
+        // A repeated key-down must not first cancel B, then cancel A.
+        let was_down = std::mem::replace(&mut self.cancel_key_down, pressed);
+        pressed && !was_down
+    }
+
+    /// One sentence's pipeline finished (inserted, or ended without text).
+    /// Returns true if a discarded recording deferred its unload until now.
+    fn on_processing_finished(&mut self, ticket: u64) -> bool {
+        // Only a sentence the coordinator is waiting on counts. After a
+        // panicked stop the state was reset; a late finish from before it
+        // must not end a newer recording or processing stage (#2408).
+        let Some(position) = self.in_flight.iter().position(|t| *t == ticket) else {
+            debug!("Ignoring pipeline finish for unknown ticket {ticket}");
+            return false;
+        };
+        self.in_flight.remove(position);
+        self.withdrawn.retain(|&t| t != ticket);
+        if self.ui_owner == Some(ticket) {
+            self.ui_owner = None;
+        }
+        if self.stage == Stage::Processing {
+            if self.in_flight.is_empty() {
+                self.settle();
+                return std::mem::take(&mut self.unload_after_discard);
+            }
+            self.disarm_if_no_cancellable_work();
+        }
+        false
     }
 
     /// Reconcile the optimistic `Stage::Recording` after the executor reports
     /// whether recording actually began (microphone access can be denied).
     fn on_start_result(&mut self, binding_id: &str, started: bool) {
-        if !started && matches!(&self.stage, Stage::Recording(id) if id == binding_id) {
-            self.stage = Stage::Idle;
-            self.hold = None;
+        if matches!(&self.stage, Stage::Recording(id) if id == binding_id) {
+            if started {
+                self.ui_owner = self.recording_ticket;
+                self.cancel_key_armed = true;
+                // The new take now owns the model's recording lifecycle.
+                self.unload_after_discard = false;
+            } else {
+                self.settle();
+            }
         }
     }
 
@@ -556,6 +616,9 @@ impl CoordinatorState {
         pressed_at: Instant,
         locked: bool,
     ) -> Effect {
+        self.queued_recording = !self.in_flight.is_empty();
+        self.recording_ticket = Some(self.next_ticket);
+        self.next_ticket += 1;
         self.stage = Stage::Recording(binding_id.clone());
         self.hold = Some(Hold { pressed_at, locked });
         Effect::Start {
@@ -565,11 +628,19 @@ impl CoordinatorState {
     }
 
     fn begin_processing(&mut self, binding_id: String, hotkey_string: String) -> Effect {
+        let ticket = self.recording_ticket.take().unwrap_or_else(|| {
+            let ticket = self.next_ticket;
+            self.next_ticket += 1;
+            ticket
+        });
+        self.in_flight.push(ticket);
         self.stage = Stage::Processing;
+        self.queued_recording = false;
         self.hold = None;
         Effect::Stop {
             binding_id,
             hotkey_string,
+            ticket,
         }
     }
 }
@@ -630,20 +701,32 @@ impl TranscriptionCoordinator {
                                 run_effect_guarded(&app, &mut state, effect);
                             }
                         }
-                        Command::Cancel {
-                            recording_was_active,
-                        } => {
-                            // A cancel while transcribing ends the take too.
-                            let busy =
-                                recording_was_active || matches!(state.stage, Stage::Processing);
-                            state.on_cancel(recording_was_active);
-                            if busy {
-                                emit_recording_phase(&app, RecordingPhase::Cancelled);
+                        Command::Cancel => cancel(&app, &mut state, CancelSource::Explicit),
+                        Command::CancelShortcut { pressed } => {
+                            if state.on_cancel_key(pressed) {
+                                cancel(&app, &mut state, CancelSource::Shortcut);
                             }
                         }
-                        Command::ProcessingFinished => {
-                            if let Some(effect) = state.on_processing_finished() {
-                                run_effect_guarded(&app, &mut state, effect);
+                        #[cfg(windows)]
+                        Command::WindowsEscapePress => {
+                            if state.accepts_non_repeating_cancel_press() {
+                                cancel(&app, &mut state, CancelSource::Shortcut);
+                            }
+                        }
+                        Command::CancelSentence { sentence } => {
+                            cancel_sentence(&app, &mut state, sentence)
+                        }
+                        Command::ProcessingFinished { ticket } => {
+                            let was_armed = state.cancel_key_armed;
+                            let unload = state.on_processing_finished(ticket);
+                            if was_armed && !state.cancel_key_armed {
+                                unregister_cancel_after_dictation(&app);
+                            }
+                            if unload {
+                                app.state::<Arc<TranscriptionManager>>()
+                                    .maybe_unload_immediately(
+                                        "discarded queued recording after drain",
+                                    );
                             }
                         }
                     }
@@ -720,20 +803,40 @@ impl TranscriptionCoordinator {
         }
     }
 
-    pub fn notify_cancel(&self, recording_was_active: bool) {
-        if self
-            .tx
-            .send(Command::Cancel {
-                recording_was_active,
-            })
-            .is_err()
-        {
+    pub fn request_cancel(&self) {
+        self.send_cancel_command(Command::Cancel);
+    }
+
+    /// The overlay's "cancel this sentence" button for the sentence it showed.
+    pub fn request_cancel_sentence(&self, sentence: u64) {
+        self.send_cancel_command(Command::CancelSentence { sentence });
+    }
+
+    pub fn send_cancel_key(&self, pressed: bool) {
+        self.send_cancel_command(Command::CancelShortcut { pressed });
+    }
+
+    #[cfg(windows)]
+    pub fn windows_escape_sender(&self) -> impl Fn() + Send + 'static {
+        let tx = self.tx.clone();
+        move || {
+            let _ = tx.send(Command::WindowsEscapePress);
+        }
+    }
+
+    fn send_cancel_command(&self, command: Command) {
+        if self.tx.send(command).is_err() {
             warn!("Transcription coordinator channel closed");
         }
     }
 
-    pub fn notify_processing_finished(&self) {
-        if self.tx.send(Command::ProcessingFinished).is_err() {
+    /// A stopped sentence's pipeline finished; see `dictation_turns`.
+    pub fn notify_processing_finished(&self, ticket: u64) {
+        if self
+            .tx
+            .send(Command::ProcessingFinished { ticket })
+            .is_err()
+        {
             warn!("Transcription coordinator channel closed");
         }
     }
@@ -778,7 +881,7 @@ fn run_effect_isolated(
                     panic_message(&*payload)
                 );
             }
-            *state = CoordinatorState::new();
+            state.reset();
             false
         }
     }
@@ -797,14 +900,131 @@ fn run_effect_guarded(app: &AppHandle, state: &mut CoordinatorState, effect: Eff
     );
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CancelSource {
+    Shortcut,
+    /// Tray ("cancel all") and CLI requests retain whole-pipeline
+    /// cancellation. The overlay's button names its sentence instead; see
+    /// [`CoordinatorState::on_cancel_sentence`].
+    Explicit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CancelScope {
+    QueuedRecording,
+    /// A stopped sentence waiting behind an earlier one, withdrawn alone.
+    QueuedSentence(u64),
+    All,
+    /// A stale overlay click: nothing is cancelled.
+    Ignored,
+}
+
+impl CancelScope {
+    fn apply(self, discard_recording: impl FnOnce(), cancel_all: impl FnOnce()) {
+        match self {
+            Self::QueuedRecording => discard_recording(),
+            Self::All => cancel_all(),
+            // Callers handle a withdrawn sentence themselves.
+            Self::QueuedSentence(_) | Self::Ignored => {}
+        }
+    }
+}
+
+fn unregister_cancel_after_dictation(app: &AppHandle) {
+    // Do not let a shortcut backend panic skip actual capture/decode cleanup.
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::shortcut::unregister_cancel_shortcut(app);
+    })) {
+        error!(
+            "Cancel shortcut cleanup panicked: {}",
+            panic_message(&*payload)
+        );
+    }
+}
+
+fn cancel(app: &AppHandle, state: &mut CoordinatorState, source: CancelSource) {
+    let was_busy = state.stage != Stage::Idle;
+    let scope = state.on_cancel(source);
+    apply_cancel(app, state, scope, was_busy);
+}
+
+/// The overlay's "cancel this sentence" button.
+fn cancel_sentence(app: &AppHandle, state: &mut CoordinatorState, sentence: u64) {
+    let was_busy = state.stage != Stage::Idle;
+    let scope = state.on_cancel_sentence(sentence);
+    if scope == CancelScope::Ignored {
+        debug!("Overlay cancel for sentence {sentence} ignored: it no longer owns the overlay");
+        return;
+    }
+    apply_cancel(app, state, scope, was_busy);
+}
+
+fn apply_cancel(app: &AppHandle, state: &mut CoordinatorState, scope: CancelScope, was_busy: bool) {
+    let still_processing = state.stage == Stage::Processing;
+    let mut restored = None;
+    let mut handed_back = scope == CancelScope::QueuedRecording;
+    let mut nothing = false;
+    // Do not let UI cleanup panics kill the coordinator.
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match scope {
+        CancelScope::QueuedSentence(ticket) => {
+            use crate::dictation_turns::Withdrawal;
+            match crate::dictation_turns::withdraw(ticket) {
+                Withdrawal::Withdrawn => {
+                    state.on_withdrawn(ticket);
+                    handed_back = true;
+                    restored = state
+                        .survivor()
+                        .filter(|&t| crate::actions::restore_sentence_ui(app, t));
+                }
+                // Every earlier sentence has already given up its turn (its
+                // report is still on the way): this one is all that is left.
+                Withdrawal::HasTurn => {
+                    state.on_cancel(CancelSource::Explicit);
+                    crate::utils::cancel_all_dictation_work(app);
+                }
+                // It has already ended by itself: nothing to cancel.
+                Withdrawal::Gone => nothing = true,
+            }
+        }
+        CancelScope::QueuedRecording => {
+            restored =
+                crate::utils::discard_queued_recording(app, still_processing, state.survivor());
+        }
+        scope => scope.apply(|| {}, || crate::utils::cancel_all_dictation_work(app)),
+    })) {
+        error!(
+            "Dictation cancellation panicked: {}",
+            panic_message(&*payload)
+        );
+    }
+    // A full cancel disables Esc even if cancelled work has yet to drain.
+    // After a scoped discard it stays armed only for any surviving sentence.
+    if !state.cancel_key_armed {
+        unregister_cancel_after_dictation(app);
+    }
+    if handed_back {
+        state.hand_back_ui(restored);
+    }
+    if was_busy && !nothing {
+        emit_recording_phase(app, RecordingPhase::Cancelled);
+    }
+}
+
 fn run_effect(app: &AppHandle, state: &mut CoordinatorState, effect: Effect) {
     match effect {
         Effect::Start {
             binding_id,
             hotkey_string,
         } => {
-            let started = start(app, &binding_id, &hotkey_string);
+            // The overlay this start shows is the new take's.
+            crate::actions::announce_take(state.recording_ticket);
+            let started = start(app, &binding_id, &hotkey_string, state.queued_recording);
+            crate::actions::announce_take(None);
             state.on_start_result(&binding_id, started);
+            if !started {
+                // A start can fail before or after taking the overlay over.
+                state.hand_back_ui(crate::actions::sentence_owning_ui());
+            }
             if started {
                 emit_recording_phase(app, RecordingPhase::Started);
             }
@@ -812,21 +1032,34 @@ fn run_effect(app: &AppHandle, state: &mut CoordinatorState, effect: Effect) {
         Effect::Stop {
             binding_id,
             hotkey_string,
+            ticket,
         } => {
+            // Finishes the ticket if the stop below never claims it.
+            let _unclaimed = crate::dictation_turns::hand_over(app, ticket);
             stop(app, &binding_id, &hotkey_string);
             emit_recording_phase(app, RecordingPhase::Stopped);
+        }
+        Effect::RefuseBusy { binding_id } => {
+            debug!("Press for '{binding_id}' refused: the previous sentence is still processing");
+            crate::notices::raise(
+                app,
+                crate::notices::Notice::new(
+                    crate::notices::NoticeCode::PreviousSentenceProcessing,
+                    crate::notices::NoticeSource::Dictation,
+                ),
+            );
         }
     }
 }
 
 /// Execute a start effect; returns whether recording actually began, so the
 /// state machine can roll back its optimistic transition on failure.
-fn start(app: &AppHandle, binding_id: &str, hotkey_string: &str) -> bool {
+fn start(app: &AppHandle, binding_id: &str, hotkey_string: &str, queued: bool) -> bool {
     let Some(action) = ACTION_MAP.get(binding_id) else {
         warn!("No action in ACTION_MAP for '{binding_id}'");
         return false;
     };
-    action.start(app, binding_id, hotkey_string);
+    action.start_with_queue(app, binding_id, hotkey_string, queued);
     let recording = app
         .try_state::<Arc<AudioRecordingManager>>()
         .is_some_and(|a| a.is_recording());
@@ -911,82 +1144,6 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------
-    // Busy-pipeline input classification.
-    //
-    // Toggle-style triggers (SIGUSR2, CLI flags, pedals that signal on both
-    // edges) flip state on every edge. Dropping a press that arrives while
-    // the previous pipeline is still processing desyncs the parity: the next
-    // edge then starts a recording no one will stop, leaving the overlay
-    // waiting for input with the button long released.
-    // ---------------------------------------------------------------------
-
-    #[test]
-    fn toggle_press_during_processing_remembers_start() {
-        assert_eq!(
-            classify_busy_input(true, ShortcutActivation::Toggle, None),
-            BusyAction::Remember
-        );
-    }
-
-    #[test]
-    fn second_toggle_press_during_processing_forgets_press() {
-        assert_eq!(
-            classify_busy_input(true, ShortcutActivation::Toggle, Some(Remembered::Locked)),
-            BusyAction::Forget
-        );
-    }
-
-    #[test]
-    fn toggle_release_during_processing_is_ignored() {
-        assert_eq!(
-            classify_busy_input(false, ShortcutActivation::Toggle, None),
-            BusyAction::Ignore
-        );
-        assert_eq!(
-            classify_busy_input(false, ShortcutActivation::Toggle, Some(Remembered::Locked)),
-            BusyAction::Ignore
-        );
-    }
-
-    #[test]
-    fn hold_modes_classify_busy_inputs_by_pending_state() {
-        let cases = [
-            (true, None, BusyAction::Remember),
-            (true, Some(Remembered::Held), BusyAction::Ignore),
-            (true, Some(Remembered::Locked), BusyAction::Forget),
-            (false, None, BusyAction::Ignore),
-            (false, Some(Remembered::Held), BusyAction::Ignore),
-            (false, Some(Remembered::Locked), BusyAction::Ignore),
-        ];
-
-        for mode in [
-            ShortcutActivation::PushToTalk,
-            ShortcutActivation::HoldOrToggle,
-        ] {
-            for (is_pressed, remembered, expected) in cases {
-                assert_eq!(classify_busy_input(is_pressed, mode, remembered), expected);
-            }
-        }
-    }
-
-    /// Toggle parity across a busy window: an odd number of presses remembers
-    /// one start, each further press flips the remembered press off/on again.
-    #[test]
-    fn toggle_presses_alternate_remember_and_forget_while_busy() {
-        let mut remembered = None;
-        for expected in [
-            BusyAction::Remember,
-            BusyAction::Forget,
-            BusyAction::Remember,
-        ] {
-            let action = classify_busy_input(true, ShortcutActivation::Toggle, remembered);
-            assert_eq!(action, expected);
-            remembered = (action == BusyAction::Remember).then_some(Remembered::Locked);
-        }
-        assert!(remembered.is_some());
-    }
-
-    // ---------------------------------------------------------------------
     // Sequence-level regression coverage for issue #1539.
     //
     // Under X11 key auto-repeat, holding a push-to-talk key does not emit one
@@ -1056,6 +1213,7 @@ mod tests {
             match effect {
                 Some(Effect::Start { .. }) => starts += 1,
                 Some(Effect::Stop { .. }) => stops += 1,
+                Some(Effect::RefuseBusy { .. }) => panic!("nothing is processing here"),
                 None => {}
             }
         }
@@ -1121,106 +1279,6 @@ mod tests {
     // through the real machine.
     // ---------------------------------------------------------------------
 
-    /// PTT press while the pipeline is busy is remembered and starts recording
-    /// once the pipeline drains.
-    #[test]
-    fn press_during_processing_starts_after_drain() {
-        let mut state = CoordinatorState::new();
-        let now = Instant::now();
-
-        let effect = state.on_input(ptt_input(true), now);
-        assert!(matches!(effect, Some(Effect::Start { .. })));
-
-        let effect = state.on_input(ptt_input(false), now + Duration::from_millis(100));
-        assert!(effect.is_none(), "release should be deferred, not fired");
-
-        let effect = state.on_grace_expired();
-        assert!(matches!(effect, Some(Effect::Stop { .. })));
-
-        let effect = state.on_input(ptt_input(true), now + Duration::from_millis(200));
-        assert!(effect.is_none(), "busy pipeline must remember, not start");
-
-        let effect = state.on_processing_finished();
-        assert!(
-            matches!(effect, Some(Effect::Start { .. })),
-            "remembered press should start once the pipeline drains"
-        );
-    }
-
-    /// Two toggle presses inside one busy window net to no-op: nothing starts
-    /// when the pipeline drains (toggle parity).
-    #[test]
-    fn toggle_presses_during_processing_net_noop_after_drain() {
-        let mut state = CoordinatorState::new();
-        let now = Instant::now();
-
-        let effect = state.on_input(ptt_input(true), now);
-        assert!(matches!(effect, Some(Effect::Start { .. })));
-        let effect = state.on_input(ptt_input(false), now + Duration::from_millis(100));
-        assert!(effect.is_none());
-        let effect = state.on_grace_expired();
-        assert!(matches!(effect, Some(Effect::Stop { .. })));
-
-        let toggle = |state: &mut CoordinatorState, at: Instant| {
-            state.on_input(
-                InputEvent {
-                    binding_id: BINDING.to_string(),
-                    hotkey_string: BINDING.to_string(),
-                    is_pressed: true,
-                    mode: ShortcutActivation::Toggle,
-                    hold_threshold: Duration::ZERO,
-                    external: true,
-                    received_at: at,
-                },
-                at,
-            )
-        };
-
-        let effect = toggle(&mut state, now + Duration::from_millis(200));
-        assert!(effect.is_none());
-        let effect = toggle(&mut state, now + Duration::from_millis(300));
-        assert!(effect.is_none());
-
-        let effect = state.on_processing_finished();
-        assert!(
-            effect.is_none(),
-            "even number of busy toggle presses must not start recording"
-        );
-        assert_eq!(state.stage, Stage::Idle);
-    }
-
-    /// Cancel while processing abandons a remembered press: the pipeline drains
-    /// to idle and nothing starts.
-    #[test]
-    fn cancel_during_processing_drops_remembered_press() {
-        let mut state = CoordinatorState::new();
-        let now = Instant::now();
-
-        let effect = state.on_input(ptt_input(true), now);
-        assert!(matches!(effect, Some(Effect::Start { .. })));
-        let effect = state.on_input(ptt_input(false), now + Duration::from_millis(100));
-        assert!(effect.is_none());
-        let effect = state.on_grace_expired();
-        assert!(matches!(effect, Some(Effect::Stop { .. })));
-
-        let effect = state.on_input(ptt_input(true), now + Duration::from_millis(200));
-        assert!(effect.is_none());
-
-        state.on_cancel(false);
-        assert_eq!(
-            state.stage,
-            Stage::Processing,
-            "cancel must not reset mid-processing — the pipeline still finishes"
-        );
-
-        let effect = state.on_processing_finished();
-        assert!(
-            effect.is_none(),
-            "cancelled session must not spawn a deferred recording"
-        );
-        assert_eq!(state.stage, Stage::Idle);
-    }
-
     fn toggle_input(external: bool) -> InputEvent {
         toggle_input_for(BINDING, external)
     }
@@ -1247,51 +1305,6 @@ mod tests {
     }
 
     const OTHER_BINDING: &str = "transcribe_with_post_process";
-
-    /// Only one press can be pending. Once a binding has claimed it, a toggle
-    /// for a different binding is ignored (as it is while recording) instead of
-    /// replacing the remembered press, so the pending binding's parity holds:
-    /// two transcribe toggles still net to no-op.
-    #[test]
-    fn different_binding_does_not_replace_pending_press() {
-        let mut state = CoordinatorState::new();
-        let now = Instant::now();
-        drive_into_processing(&mut state, now);
-
-        let at = |ms| now + Duration::from_millis(ms);
-        assert!(state.on_input(toggle_input(true), at(200)).is_none());
-        assert!(state
-            .on_input(toggle_input_for(OTHER_BINDING, true), at(300))
-            .is_none());
-        assert!(state.on_input(toggle_input(true), at(400)).is_none());
-
-        let effect = state.on_processing_finished();
-        assert!(
-            effect.is_none(),
-            "two transcribe toggles net to no-op; the ignored post-process toggle must not start"
-        );
-        assert_eq!(state.stage, Stage::Idle);
-    }
-
-    /// The binding that claimed the pending press is the one that starts on
-    /// drain, regardless of other bindings toggled in between.
-    #[test]
-    fn drain_starts_the_pending_binding_not_a_later_one() {
-        let mut state = CoordinatorState::new();
-        let now = Instant::now();
-        drive_into_processing(&mut state, now);
-
-        let at = |ms| now + Duration::from_millis(ms);
-        assert!(state.on_input(toggle_input(true), at(200)).is_none());
-        assert!(state
-            .on_input(toggle_input_for(OTHER_BINDING, true), at(300))
-            .is_none());
-
-        match state.on_processing_finished() {
-            Some(Effect::Start { binding_id, .. }) => assert_eq!(binding_id, BINDING),
-            other => panic!("expected Start for '{BINDING}', got {other:?}"),
-        }
-    }
 
     /// External triggers fire on every edge by design (e.g. SIGUSR2 sent on
     /// both key press and release). Two edges inside the debounce window must
@@ -1434,7 +1447,13 @@ mod tests {
         ));
         assert!(state.on_input(input(mode, false), t0 + ms(800)).is_none());
         let stop = state.on_grace_expired().expect("the release stops");
-        assert!(matches!(stop, Effect::Stop { .. }));
+        let Effect::Stop {
+            ticket: old_ticket, ..
+        } = &stop
+        else {
+            panic!("expected Stop, got {stop:?}");
+        };
+        let old_ticket = *old_ticket;
         assert_eq!(state.stage, Stage::Processing);
         assert!(!run_effect_isolated(
             &mut state,
@@ -1458,11 +1477,17 @@ mod tests {
         assert!(matches!(state.stage, Stage::Recording(_)));
 
         // The first pipeline finishes late.
-        assert!(state.on_processing_finished().is_none());
+        state.on_processing_finished(old_ticket);
         assert!(
             matches!(state.stage, Stage::Recording(_)),
             "a stale finish must not end the new recording"
         );
+        // The reset kept the ticket counter: the new sentence gets a new one.
+        assert!(state.on_input(input(mode, false), t0 + ms(2_800)).is_none());
+        match state.on_grace_expired() {
+            Some(Effect::Stop { ticket, .. }) => assert!(ticket > old_ticket),
+            other => panic!("expected Stop, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1531,15 +1556,14 @@ mod tests {
         assert!(state.is_locked());
 
         // Seconds later the user presses again to finish.
-        assert!(matches!(
-            state.on_input(input(mode, true), t0 + ms(5000)),
-            Some(Effect::Stop { .. })
-        ));
+        let stop = state.on_input(input(mode, true), t0 + ms(5000));
+        assert!(matches!(stop, Some(Effect::Stop { .. })));
         assert_eq!(state.stage, Stage::Processing);
         // The release of that stopping press lands in the busy window and is
-        // ignored, so nothing is remembered for the drain.
+        // ignored: it starts nothing.
         assert!(state.on_input(input(mode, false), t0 + ms(5080)).is_none());
-        assert!(state.on_processing_finished().is_none());
+        assert!(state.on_grace_expired().is_none());
+        state.on_processing_finished(ticket_of(&stop));
         assert_eq!(state.stage, Stage::Idle);
     }
 
@@ -1659,37 +1683,6 @@ mod tests {
         );
     }
 
-    /// Hold-or-toggle: a press remembered during the busy window is measured
-    /// from the real key-down, so a hold that straddles the drain still counts
-    /// as a hold when it is released shortly after recording actually starts.
-    #[test]
-    fn hold_or_toggle_remembered_press_measures_hold_from_real_key_down() {
-        let mode = ShortcutActivation::HoldOrToggle;
-        let mut state = CoordinatorState::new();
-        let t0 = Instant::now();
-
-        // Previous session: hold, release, stop → Processing.
-        state.on_input(input(mode, true), t0);
-        state.on_input(input(mode, false), t0 + ms(800));
-        assert!(matches!(
-            state.on_grace_expired(),
-            Some(Effect::Stop { .. })
-        ));
-
-        // Pressed again while busy; still held when the pipeline drains 700ms later.
-        assert!(state.on_input(input(mode, true), t0 + ms(1000)).is_none());
-        assert!(matches!(
-            state.on_processing_finished(),
-            Some(Effect::Start { .. })
-        ));
-        // Released 100ms after recording began — but 800ms after key-down.
-        assert!(state.on_input(input(mode, false), t0 + ms(1800)).is_none());
-        assert!(
-            matches!(state.on_grace_expired(), Some(Effect::Stop { .. })),
-            "held 800ms overall: must stop, not lock"
-        );
-    }
-
     /// Toggle: releases never stop, the next press does. (Toggle is the
     /// combined machine with the session locked from the start.)
     #[test]
@@ -1747,7 +1740,7 @@ mod tests {
         assert!(state.on_grace_expired().is_none());
         assert!(state.is_locked());
 
-        state.on_cancel(true);
+        state.on_cancel(CancelSource::Shortcut);
         assert_eq!(state.stage, Stage::Idle);
         assert!(!state.is_locked());
         assert!(matches!(
@@ -1786,141 +1779,1385 @@ mod tests {
         assert_eq!(state.stage, Stage::Processing);
     }
 
+    // ---------------------------------------------------------------------
+    // A press while earlier sentences are still being transcribed or
+    // inserted (plan v4 Review Focus 3; RAK-16, Chief 2026-12-10). Upstream
+    // remembered the press and opened the microphone only after the drain,
+    // so a sentence spoken in between was lost. Shengxie records it at once,
+    // queues it (one sentence at most) and inserts it after the earlier one.
+    // ---------------------------------------------------------------------
+
+    fn ticket_of(effect: &Option<Effect>) -> u64 {
+        match effect {
+            Some(Effect::Stop { ticket, .. }) => *ticket,
+            other => panic!("expected Stop, got {other:?}"),
+        }
+    }
+
+    /// PTT press → deferred release → grace: one sentence stopped.
+    fn ptt_sentence(
+        state: &mut CoordinatorState,
+        pressed: Instant,
+        held: Duration,
+    ) -> Option<Effect> {
+        let start = state.on_input(ptt_input(true), pressed);
+        assert!(
+            matches!(start, Some(Effect::Start { .. })),
+            "the press must open the microphone at once, got {start:?}"
+        );
+        state.on_start_result(BINDING, true);
+        assert!(state.on_input(ptt_input(false), pressed + held).is_none());
+        state.on_grace_expired()
+    }
+
+    /// The Review Focus 3 pin: a second sentence spoken while the first is
+    /// still transcribing is recorded from its own key-down, waits its turn,
+    /// and both are inserted exactly once, in the order they were spoken,
+    /// even when the second transcribes faster. A third press while both are
+    /// pending is refused with a notice, never silently dropped, and opens no
+    /// microphone. The pipelines here are threads standing in for
+    /// transcription + paste; turn order is the production
+    /// `DictationTurns`, and finishes go back through `on_processing_finished`
+    /// the way `dictation_turns::finish` sends them.
     #[test]
-    fn hold_or_toggle_tap_during_processing_queues_locked_start() {
-        let mode = ShortcutActivation::HoldOrToggle;
+    fn press_while_transcribing_is_pinned() {
+        use shengxie_core::dictation_queue::DictationTurns;
+        use std::sync::{mpsc, Arc, Mutex};
+
+        let turns = Arc::new(DictationTurns::new());
+        let inserted = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let (finished_tx, finished_rx) = mpsc::channel::<u64>();
+        let spawn_pipeline = |ticket: u64, text: &'static str, transcribe: Duration| {
+            turns.enqueue(ticket);
+            let turns = Arc::clone(&turns);
+            let inserted = Arc::clone(&inserted);
+            let finished_tx = finished_tx.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(transcribe);
+                assert!(turns.wait_turn(ticket));
+                inserted.lock().unwrap().push(text);
+                turns.finish(ticket);
+                finished_tx.send(ticket).unwrap();
+            })
+        };
+
+        let mut state = CoordinatorState::new();
+        let t0 = Instant::now();
+
+        // Sentence A: spoken and stopped; its pipeline is slow.
+        let a = ticket_of(&ptt_sentence(&mut state, t0, ms(1_500)));
+        assert_eq!(state.stage, Stage::Processing);
+        let pipeline_a = spawn_pipeline(a, "A", ms(150));
+
+        // Sentence B: pressed while A transcribes. Recording starts on this
+        // key-down, not after A drains.
+        let b = ticket_of(&ptt_sentence(&mut state, t0 + ms(1_600), ms(900)));
+        assert_ne!(a, b);
+        assert_eq!(state.in_flight, vec![a, b]);
+        assert_eq!(state.stage, Stage::Processing);
+        let pipeline_b = spawn_pipeline(b, "B", ms(10));
+
+        // A third press with A processing and B queued: refused with a notice.
+        let refused = state.on_input(ptt_input(true), t0 + ms(2_700));
+        assert!(
+            matches!(refused, Some(Effect::RefuseBusy { .. })),
+            "a press beyond the queue must be refused out loud, got {refused:?}"
+        );
+        assert_eq!(state.stage, Stage::Processing, "no microphone opened");
+        assert!(state.on_input(ptt_input(false), t0 + ms(2_800)).is_none());
+        assert!(state.on_grace_expired().is_none());
+        assert_eq!(
+            state.in_flight,
+            vec![a, b],
+            "the refused press queued nothing"
+        );
+
+        pipeline_a.join().unwrap();
+        pipeline_b.join().unwrap();
+        drop(finished_tx);
+        let finish_order: Vec<u64> = finished_rx.iter().collect();
+        assert_eq!(finish_order, vec![a, b]);
+        for ticket in &finish_order {
+            state.on_processing_finished(*ticket);
+        }
+
+        assert_eq!(
+            *inserted.lock().unwrap(),
+            vec!["A", "B"],
+            "no sentence lost, repeated or reordered"
+        );
+        assert!(turns.is_empty());
+        assert!(state.in_flight.is_empty());
+        assert_eq!(state.stage, Stage::Idle);
+
+        // Once drained, the hotkey works as usual.
+        let c = ptt_sentence(&mut state, t0 + ms(4_000), ms(500));
+        assert!(matches!(c, Some(Effect::Stop { .. })));
+    }
+
+    /// Rewrites upstream `press_during_processing_starts_after_drain`: the
+    /// press while busy starts recording at once instead of after the drain.
+    #[test]
+    fn press_during_processing_starts_at_once() {
+        let mut state = CoordinatorState::new();
+        let now = Instant::now();
+
+        let first = ptt_sentence(&mut state, now, ms(100));
+        let first = ticket_of(&first);
+
+        let effect = state.on_input(ptt_input(true), now + ms(200));
+        assert!(
+            matches!(effect, Some(Effect::Start { .. })),
+            "busy pipeline must record now, not remember"
+        );
+        assert_eq!(state.stage, Stage::Recording(BINDING.to_string()));
+
+        // The earlier sentence finishing does not touch the new recording.
+        state.on_processing_finished(first);
+        assert_eq!(state.stage, Stage::Recording(BINDING.to_string()));
+        assert!(state.in_flight.is_empty());
+    }
+
+    /// Rewrites upstream `ptt_tap_inside_busy_window_nets_noop`: a 40 ms
+    /// push-to-talk tap while busy is recorded and queued, not dropped. (A
+    /// clip that short then ends quietly at the "too short" gate, exactly as
+    /// it would when idle.)
+    #[test]
+    fn ptt_tap_inside_busy_window_records_and_queues() {
         let mut state = CoordinatorState::new();
         let t0 = Instant::now();
         hold_or_toggle_into_processing(&mut state, t0);
 
-        assert!(state.on_input(input(mode, true), t0 + ms(1000)).is_none());
-        assert!(state.on_input(input(mode, false), t0 + ms(1100)).is_none());
-        assert!(state.on_grace_expired().is_none());
-        assert!(state.is_locked(), "a busy tap should queue a locked start");
         assert!(matches!(
-            state.on_processing_finished(),
+            state.on_input(ptt_input(true), t0 + ms(1000)),
             Some(Effect::Start { .. })
         ));
-        assert!(state.is_locked());
-    }
-
-    #[test]
-    fn hold_or_toggle_completed_hold_during_processing_nets_noop() {
-        let mode = ShortcutActivation::HoldOrToggle;
-        let mut state = CoordinatorState::new();
-        let t0 = Instant::now();
-        hold_or_toggle_into_processing(&mut state, t0);
-
-        assert!(state.on_input(input(mode, true), t0 + ms(1000)).is_none());
-        assert!(state.on_input(input(mode, false), t0 + ms(1600)).is_none());
-        assert!(state.on_grace_expired().is_none());
-        assert!(!state.is_locked());
-
-        assert!(
-            state.on_processing_finished().is_none(),
-            "a 600ms hold that ended before the drain has nothing left to start"
-        );
-        assert_eq!(state.stage, Stage::Idle);
-    }
-
-    #[test]
-    fn hold_or_toggle_two_taps_during_processing_net_noop() {
-        let mode = ShortcutActivation::HoldOrToggle;
-        let mut state = CoordinatorState::new();
-        let t0 = Instant::now();
-        hold_or_toggle_into_processing(&mut state, t0);
-
-        assert!(state.on_input(input(mode, true), t0 + ms(1000)).is_none());
-        assert!(state.on_input(input(mode, false), t0 + ms(1100)).is_none());
-        assert!(state.on_grace_expired().is_none());
-        assert!(state.is_locked());
-
-        assert!(state.on_input(input(mode, true), t0 + ms(1500)).is_none());
-        assert!(
-            !state.is_locked(),
-            "the second tap's press forgets the queued tap"
-        );
-        assert!(state.on_input(input(mode, false), t0 + ms(1600)).is_none());
-        assert!(state.grace_deadline().is_none());
-
-        assert!(state.on_processing_finished().is_none());
-        assert_eq!(state.stage, Stage::Idle);
-    }
-
-    #[test]
-    fn ptt_tap_inside_busy_window_nets_noop() {
-        let mut state = CoordinatorState::new();
-        let t0 = Instant::now();
-        hold_or_toggle_into_processing(&mut state, t0);
-
-        assert!(state.on_input(ptt_input(true), t0 + ms(1000)).is_none());
         assert!(state.on_input(ptt_input(false), t0 + ms(1040)).is_none());
-        assert!(state.on_grace_expired().is_none());
-        assert!(state.on_processing_finished().is_none());
+        assert!(matches!(
+            state.on_grace_expired(),
+            Some(Effect::Stop { .. })
+        ));
+        assert_eq!(state.in_flight.len(), 2);
+        assert_eq!(state.stage, Stage::Processing);
     }
 
-    /// The pipeline drains inside the 50ms grace of a busy tap: recording
-    /// starts first (unlocked, from the real key-down), and the grace then
-    /// resolves against the live recording, locking it as the tap it was.
+    /// Rewrites upstream `hold_or_toggle_completed_hold_during_processing_nets_noop`:
+    /// a 600 ms hold that ends while the earlier sentence is still processing
+    /// was recorded the whole time and is queued, not forgotten.
     #[test]
-    fn hold_or_toggle_drain_inside_busy_release_grace_still_classifies_tap() {
+    fn hold_or_toggle_completed_hold_during_processing_is_recorded() {
         let mode = ShortcutActivation::HoldOrToggle;
         let mut state = CoordinatorState::new();
         let t0 = Instant::now();
         hold_or_toggle_into_processing(&mut state, t0);
 
-        assert!(state.on_input(input(mode, true), t0 + ms(1000)).is_none());
-        assert!(state.on_input(input(mode, false), t0 + ms(1100)).is_none());
         assert!(matches!(
-            state.on_processing_finished(),
+            state.on_input(input(mode, true), t0 + ms(1000)),
             Some(Effect::Start { .. })
         ));
-        assert!(!state.is_locked());
-
-        assert!(state.on_grace_expired().is_none());
-        assert!(state.is_locked(), "the deferred 100ms release is a tap");
-    }
-
-    /// X11 auto-repeat while busy, key still held at the drain: recording
-    /// starts measured from the first press, not from the last synthesized
-    /// press before the drain. Released 400ms after the real key-down but
-    /// only ~100ms after the drain — a hold, so it must stop rather than lock.
-    #[test]
-    fn hold_or_toggle_autorepeat_burst_straddling_drain_measures_from_first_press() {
-        let mode = ShortcutActivation::HoldOrToggle;
-        let mut state = CoordinatorState::new();
-        let t0 = Instant::now();
-        hold_or_toggle_into_processing(&mut state, t0);
-
-        let mut clock = t0 + ms(1000);
-        assert!(state.on_input(input(mode, true), clock).is_none());
-        for _ in 0..30 {
-            clock += ms(5);
-            assert!(state.on_input(input(mode, false), clock).is_none());
-            clock += ms(5);
-            assert!(state.on_input(input(mode, true), clock).is_none());
-            assert!(state.grace_deadline().is_none());
-        }
-
-        // Drain at ~t0 + 1300ms with the key still down.
-        assert!(matches!(
-            state.on_processing_finished(),
-            Some(Effect::Start { .. })
-        ));
-        assert!(!state.is_locked());
-
-        for _ in 0..10 {
-            clock += ms(5);
-            assert!(state.on_input(input(mode, false), clock).is_none());
-            clock += ms(5);
-            assert!(state.on_input(input(mode, true), clock).is_none());
-        }
-        assert_eq!(clock, t0 + ms(1400));
-        assert!(state.on_input(input(mode, false), clock).is_none());
+        assert!(state.on_input(input(mode, false), t0 + ms(1600)).is_none());
         assert!(
             matches!(state.on_grace_expired(), Some(Effect::Stop { .. })),
-            "held 400ms since the real key-down: must stop, not lock"
+            "a 600ms hold stops and queues its sentence"
+        );
+        assert_eq!(state.in_flight.len(), 2);
+    }
+
+    /// Hold-or-toggle tap while busy: recording starts at once and the tap
+    /// locks it on, as it would when idle; the next press stops it.
+    #[test]
+    fn hold_or_toggle_tap_during_processing_locks_new_recording() {
+        let mode = ShortcutActivation::HoldOrToggle;
+        let mut state = CoordinatorState::new();
+        let t0 = Instant::now();
+        hold_or_toggle_into_processing(&mut state, t0);
+
+        assert!(matches!(
+            state.on_input(input(mode, true), t0 + ms(1000)),
+            Some(Effect::Start { .. })
+        ));
+        assert!(state.on_input(input(mode, false), t0 + ms(1100)).is_none());
+        assert!(state.on_grace_expired().is_none());
+        assert!(state.is_recording_locked());
+        assert!(matches!(
+            state.on_input(input(mode, true), t0 + ms(3000)),
+            Some(Effect::Stop { .. })
+        ));
+        assert_eq!(state.in_flight.len(), 2);
+    }
+
+    /// Toggle triggers while busy: the first press records, the second
+    /// stops, so parity holds without remembering anything.
+    #[test]
+    fn toggle_presses_during_processing_record_and_stop() {
+        let mut state = CoordinatorState::new();
+        let now = Instant::now();
+        drive_into_processing(&mut state, now);
+
+        assert!(matches!(
+            state.on_input(toggle_input(true), now + ms(200)),
+            Some(Effect::Start { .. })
+        ));
+        assert!(matches!(
+            state.on_input(toggle_input(true), now + ms(300)),
+            Some(Effect::Stop { .. })
+        ));
+        assert_eq!(state.in_flight.len(), 2);
+        assert_eq!(state.stage, Stage::Processing);
+    }
+
+    /// The queue holds one sentence behind the one in progress. A press
+    /// beyond it is refused (notice, no microphone) in every mode; once the
+    /// oldest finishes, a press records again.
+    #[test]
+    fn press_beyond_the_queue_is_refused_until_one_finishes() {
+        for mode in [
+            ShortcutActivation::PushToTalk,
+            ShortcutActivation::HoldOrToggle,
+            ShortcutActivation::Toggle,
+        ] {
+            let mut state = CoordinatorState::new();
+            let now = Instant::now();
+            let first = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+            let _second = ticket_of(&ptt_sentence(&mut state, now + ms(600), ms(500)));
+
+            let effect = state.on_input(input(mode, true), now + ms(1_200));
+            assert!(
+                matches!(&effect, Some(Effect::RefuseBusy { binding_id }) if binding_id == BINDING),
+                "{mode:?}: expected RefuseBusy, got {effect:?}"
+            );
+            assert_eq!(state.stage, Stage::Processing);
+            assert_eq!(state.in_flight.len(), 2);
+
+            state.on_processing_finished(first);
+            assert_eq!(state.stage, Stage::Processing);
+            assert!(
+                matches!(
+                    state.on_input(input(mode, true), now + ms(1_400)),
+                    Some(Effect::Start { .. })
+                ),
+                "{mode:?}: one slot free again"
+            );
+        }
+    }
+
+    /// Escape during the queued recording ends that recording; the stage
+    /// goes back to processing (not idle) until the earlier sentence's
+    /// pipeline reports back.
+    #[test]
+    fn cancel_during_queued_recording_waits_for_earlier_sentence() {
+        let mut state = CoordinatorState::new();
+        let now = Instant::now();
+        let first = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+        assert!(matches!(
+            state.on_input(ptt_input(true), now + ms(600)),
+            Some(Effect::Start { .. })
+        ));
+
+        assert_eq!(
+            state.on_cancel(CancelSource::Shortcut),
+            CancelScope::QueuedRecording
         );
         assert_eq!(state.stage, Stage::Processing);
+        assert_eq!(state.in_flight, vec![first]);
+
+        assert!(
+            state.on_processing_finished(first),
+            "discard defers cleanup until A ends"
+        );
+        assert_eq!(state.stage, Stage::Idle);
+        assert!(!state.on_processing_finished(first), "no duplicate unload");
+    }
+
+    #[test]
+    fn esc_during_queued_recording_keeps_earlier_sentence() {
+        use crate::actions::{after_stop, AfterStop};
+        use shengxie_core::gate::CaptureStats;
+        use std::cell::Cell;
+
+        let mut state = CoordinatorState::new();
+        let now = Instant::now();
+        let a = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+        let cancel_generation = Cell::new(0);
+        let generation_at_stop = cancel_generation.get();
+
+        assert!(matches!(
+            state.on_input(ptt_input(true), now + ms(600)),
+            Some(Effect::Start { .. })
+        ));
+        assert!(state.queued_recording);
+        let b_discarded = Cell::new(false);
+        assert!(state.on_cancel_key(true));
+        state.on_cancel(CancelSource::Shortcut).apply(
+            || b_discarded.set(true),
+            || cancel_generation.set(cancel_generation.get() + 1),
+        );
+        assert!(b_discarded.get());
+        assert!(
+            state.cancel_key_armed,
+            "the earlier sentence is still cancellable"
+        );
+        assert!(!state.on_cancel_key(true), "holding Esc cannot cancel A");
+        assert!(!state.on_cancel_key(false));
+        assert!(state.on_input(ptt_input(false), now + ms(700)).is_none());
+        assert!(state.on_grace_expired().is_none());
+        assert_eq!(state.in_flight, [a], "B never gets a pipeline ticket");
+
+        let samples = [0.5; 16];
+        let stats = CaptureStats {
+            capture_ms: 500,
+            speech_ms: 300,
+        };
+        let mut inserted = Vec::new();
+        let mut history = Vec::new();
+        if after_stop(
+            cancel_generation.get() != generation_at_stop,
+            Some(&samples),
+            &stats,
+        ) == AfterStop::Transcribe
+        {
+            inserted.push(a);
+            history.push(a);
+        }
+        state.on_processing_finished(a);
+        assert_eq!(inserted, [a]);
+        assert_eq!(history, [a]);
+        assert_eq!(state.stage, Stage::Idle);
+        assert_ne!(
+            ticket_of(&ptt_sentence(&mut state, now + ms(900), ms(500))),
+            a
+        );
+    }
+
+    #[test]
+    fn esc_while_only_processing_cancels_in_flight() {
+        use crate::actions::{after_stop, AfterStop};
+        use shengxie_core::gate::CaptureStats;
+        use std::cell::Cell;
+
+        let mut state = CoordinatorState::new();
+        let now = Instant::now();
+        let a = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+        let b = ticket_of(&ptt_sentence(&mut state, now + ms(600), ms(500)));
+        let cancel_generation = Cell::new(0);
+        let generations_at_stop = [(a, 0), (b, 0)];
+        assert!(state.on_cancel_key(true));
+        state.on_cancel(CancelSource::Shortcut).apply(
+            || panic!("no recording to discard"),
+            || cancel_generation.set(1),
+        );
+        assert_eq!(state.stage, Stage::Processing);
+        assert_eq!(state.in_flight, [a, b]);
+        for (ticket, generation) in generations_at_stop {
+            assert_eq!(
+                after_stop(
+                    cancel_generation.get() != generation,
+                    None,
+                    &CaptureStats::default()
+                ),
+                AfterStop::Cancelled
+            );
+            state.on_processing_finished(ticket);
+        }
+        assert_eq!(state.stage, Stage::Idle);
+    }
+
+    #[test]
+    fn a_queued_take_stays_recording_only_after_the_earlier_sentence_finishes() {
+        let mut state = CoordinatorState::new();
+        let now = Instant::now();
+        let a = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+        assert!(matches!(
+            state.on_input(ptt_input(true), now + ms(600)),
+            Some(Effect::Start { .. })
+        ));
+        state.on_processing_finished(a);
+        assert!(state.queued_recording);
+        assert_eq!(
+            state.on_cancel(CancelSource::Shortcut),
+            CancelScope::QueuedRecording
+        );
+        assert_eq!(state.stage, Stage::Idle);
+    }
+
+    #[test]
+    fn late_esc_while_idle_does_not_swallow_the_next_recordings_first_esc() {
+        let mut state = CoordinatorState::new();
+        let now = Instant::now();
+        let a = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+        assert!(state.on_cancel_key(true));
+        assert_eq!(state.on_cancel(CancelSource::Shortcut), CancelScope::All);
+        assert!(!state.on_cancel_key(true)); // Hold/repeat while cancelled work drains.
+        state.on_processing_finished(a);
+        assert!(!state.cancel_key_down);
+        assert!(!state.on_cancel_key(true)); // Late edge before unregister; no release.
+        assert!(matches!(
+            state.on_input(ptt_input(true), now + ms(700)),
+            Some(Effect::Start { .. })
+        ));
+        state.on_start_result(BINDING, true);
+        assert!(state.on_cancel_key(true));
+        assert_eq!(state.on_cancel(CancelSource::Shortcut), CancelScope::All);
+    }
+
+    #[test]
+    fn windows_cancel_presses_need_no_release_message_between_dictations() {
+        let mut state = CoordinatorState::new();
+        let now = Instant::now();
+        let a = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+        assert!(matches!(
+            state.on_input(ptt_input(true), now + ms(600)),
+            Some(Effect::Start { .. })
+        ));
+        state.on_start_result(BINDING, true);
+        assert!(state.accepts_non_repeating_cancel_press());
+        assert_eq!(
+            state.on_cancel(CancelSource::Shortcut),
+            CancelScope::QueuedRecording
+        );
+        assert_eq!(state.in_flight, [a]);
+        state.on_processing_finished(a);
+        assert_eq!(state.stage, Stage::Idle);
+        assert!(!state.accepts_non_repeating_cancel_press());
+
+        // The Windows smoke probe covers which injected edges produce a press
+        // as the Windows hook is disarmed and re-armed. No release message reaches this layer.
+        assert!(matches!(
+            state.on_input(ptt_input(true), now + ms(700)),
+            Some(Effect::Start { .. })
+        ));
+        state.on_start_result(BINDING, true);
+        assert!(state.accepts_non_repeating_cancel_press());
+        assert_eq!(state.on_cancel(CancelSource::Shortcut), CancelScope::All);
+        assert_eq!(state.stage, Stage::Idle);
+    }
+
+    #[test]
+    fn full_cancel_disarms_escape_while_draining_until_a_recording_starts() {
+        let mut state = CoordinatorState::new();
+        let now = Instant::now();
+        let _a = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+        assert!(state.on_cancel_key(true));
+        assert_eq!(state.on_cancel(CancelSource::Shortcut), CancelScope::All);
+        assert_eq!(state.stage, Stage::Processing);
+        assert!(!state.cancel_key_armed);
+        assert!(!state.on_cancel_key(false));
+        assert!(
+            !state.on_cancel_key(true),
+            "ignore even a fresh press while disarmed"
+        );
+        assert!(matches!(
+            state.on_input(ptt_input(true), now + ms(700)),
+            Some(Effect::Start { .. })
+        ));
+        state.on_start_result(BINDING, true);
+        assert!(state.on_cancel_key(true));
+        assert_eq!(
+            state.on_cancel(CancelSource::Shortcut),
+            CancelScope::QueuedRecording
+        );
+        assert!(
+            !state.cancel_key_armed,
+            "only the previously cancelled ticket remains"
+        );
+    }
+
+    #[test]
+    fn explicit_cancel_remains_global_during_a_queued_recording() {
+        let mut state = CoordinatorState::new();
+        let now = Instant::now();
+        let a = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+        assert!(matches!(
+            state.on_input(ptt_input(true), now + ms(600)),
+            Some(Effect::Start { .. })
+        ));
+        assert!(state.queued_recording);
+        assert_eq!(state.on_cancel(CancelSource::Explicit), CancelScope::All);
+        assert_eq!(state.stage, Stage::Processing);
+        assert_eq!(state.in_flight, [a]);
+    }
+
+    /// A queued recording whose microphone fails to open rolls back to the
+    /// processing stage, not idle.
+    #[test]
+    fn failed_start_while_busy_rolls_back_to_processing() {
+        let mut state = CoordinatorState::new();
+        let now = Instant::now();
+        let _first = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+        assert!(matches!(
+            state.on_input(ptt_input(true), now + ms(600)),
+            Some(Effect::Start { .. })
+        ));
+        state.on_start_result(BINDING, false);
+        assert_eq!(state.stage, Stage::Processing);
+    }
+
+    /// Another binding pressed while the queued recording runs is ignored,
+    /// as it is during any recording.
+    #[test]
+    fn other_binding_during_queued_recording_is_ignored() {
+        let mut state = CoordinatorState::new();
+        let now = Instant::now();
+        drive_into_processing(&mut state, now);
+        assert!(matches!(
+            state.on_input(toggle_input(true), now + ms(200)),
+            Some(Effect::Start { .. })
+        ));
+        assert!(state
+            .on_input(toggle_input_for(OTHER_BINDING, true), now + ms(300))
+            .is_none());
+        assert_eq!(state.stage, Stage::Recording(BINDING.to_string()));
+    }
+
+    /// Finishes arrive by ticket; an unknown or repeated one changes nothing.
+    #[test]
+    fn unknown_or_repeated_finish_is_ignored() {
+        let mut state = CoordinatorState::new();
+        let now = Instant::now();
+        let first = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+        state.on_processing_finished(first + 100);
+        assert_eq!(state.stage, Stage::Processing);
+        state.on_processing_finished(first);
+        state.on_processing_finished(first);
+        assert_eq!(state.stage, Stage::Idle);
+    }
+
+    // ---------------------------------------------------------------------
+    // "Too short to type" pipeline tests (plan v4 Task 3). Synthetic audio,
+    // no human voice, goes through the production capture sink and the
+    // production smoothing (pre-roll, onset, hangover) around a stand-in
+    // detector: frame energy instead of Silero, so the tests are
+    // deterministic and need no model file. The stop route then decides;
+    // only `AfterStop::Transcribe` reaches the engine, history and paste, so
+    // every other route means no paste, no history entry and no error
+    // notice. The coordinator half checks the state returns to idle and the
+    // next sentence works.
+    // ---------------------------------------------------------------------
+
+    mod too_short {
+        use super::super::*;
+        use super::{ms, ptt_input, ticket_of};
+        use crate::actions::{after_stop, AfterStop};
+        use crate::audio_toolkit::audio::{
+            AudioFrameCallback, CaptureSink, CaptureVad, LevelCallback, VadPolicy,
+        };
+        use crate::audio_toolkit::vad::{
+            frames_for_duration_ms, SmoothedVad, VadFrame, VoiceActivityDetector,
+            VAD_OFFLINE_HANGOVER_MS, VAD_ONSET_MS, VAD_PREFILL_MS, VAD_STREAMING_HANGOVER_MS,
+        };
+        use handy_recorder::{AudioChunk, Sink};
+        use shengxie_core::gate::CaptureStats;
+
+        /// Silero's frame: 32 ms at 16 kHz.
+        const FRAME: usize = 512;
+        const RATE: usize = 16_000;
+
+        /// Voiced when a frame's RMS exceeds 0.05.
+        struct EnergyVad;
+
+        impl VoiceActivityDetector for EnergyVad {
+            fn push_frame<'a>(&'a mut self, frame: &'a [f32]) -> anyhow::Result<VadFrame<'a>> {
+                let energy = frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32;
+                Ok(if energy.sqrt() > 0.05 {
+                    VadFrame::Speech(frame)
+                } else {
+                    VadFrame::Noise
+                })
+            }
+
+            fn frame_samples(&self) -> usize {
+                FRAME
+            }
+        }
+
+        /// The capture VAD `create_capture_vad` builds, around `EnergyVad`.
+        fn capture_vad() -> CaptureVad {
+            let smoothed = SmoothedVad::new(
+                Box::new(EnergyVad),
+                frames_for_duration_ms(VAD_PREFILL_MS, FRAME),
+                frames_for_duration_ms(VAD_OFFLINE_HANGOVER_MS, FRAME),
+                frames_for_duration_ms(VAD_ONSET_MS, FRAME),
+            );
+            CaptureVad::new(
+                Box::new(smoothed),
+                frames_for_duration_ms(VAD_OFFLINE_HANGOVER_MS, FRAME),
+                frames_for_duration_ms(VAD_STREAMING_HANGOVER_MS, FRAME),
+            )
+        }
+
+        struct Recorded {
+            samples: Vec<f32>,
+            stats: CaptureStats,
+            input_silent: bool,
+        }
+
+        /// Delivers `audio` the way handy-recorder does (whole frames, the
+        /// last one zero-padded) and stops.
+        fn record(audio: &[f32]) -> Recorded {
+            let (ready, _ready_rx) = std::sync::mpsc::channel();
+            let on_levels: LevelCallback = Arc::new(|_| {});
+            let on_audio: AudioFrameCallback = Arc::new(|_| {});
+            let mut sink = CaptureSink::new(
+                capture_vad(),
+                VadPolicy::Offline,
+                on_levels,
+                on_audio,
+                ready,
+            );
+            for real in audio.chunks(FRAME) {
+                let mut chunk = real.to_vec();
+                chunk.resize(FRAME, 0.0);
+                sink.process_chunk(AudioChunk {
+                    samples: &chunk,
+                    sample_rate: RATE as u32,
+                    channels: 1,
+                    valid_frames: real.len(),
+                });
+            }
+            let captured = sink.finish();
+            Recorded {
+                samples: captured.samples,
+                stats: captured.stats,
+                input_silent: captured.input_silent,
+            }
+        }
+
+        fn samples(duration: Duration) -> usize {
+            (duration.as_millis() as usize) * RATE / 1000
+        }
+
+        /// A room-quiet floor: tiny deterministic noise, not digital zeros.
+        fn quiet(duration: Duration) -> Vec<f32> {
+            let mut seed = 0x2545_f491_u32;
+            (0..samples(duration))
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.002
+                })
+                .collect()
+        }
+
+        /// Loud broadband noise (a click, a cough, a bump).
+        fn noise(duration: Duration) -> Vec<f32> {
+            let mut seed = 0x9e37_79b9_u32;
+            (0..samples(duration))
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+                })
+                .collect()
+        }
+
+        /// A steady 220 Hz tone standing in for voiced speech.
+        fn tone(duration: Duration) -> Vec<f32> {
+            (0..samples(duration))
+                .map(|i| 0.3 * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / RATE as f32).sin())
+                .collect()
+        }
+
+        fn route(recorded: &Recorded, cancelled: bool) -> AfterStop {
+            after_stop(
+                cancelled,
+                Some(recorded.samples.as_slice()),
+                &recorded.stats,
+            )
+        }
+
+        /// The coordinator side of a rejected sentence: its pipeline ends
+        /// without text and reports back; the state is idle again.
+        fn reject_through_coordinator(state: &mut CoordinatorState, at: Instant) {
+            let stop = super::ptt_sentence(state, at, ms(400));
+            let ticket = ticket_of(&stop);
+            assert_eq!(state.stage, Stage::Processing);
+            state.on_processing_finished(ticket);
+            assert_eq!(state.stage, Stage::Idle, "back to idle after a quiet end");
+        }
+
+        #[test]
+        fn silence_2s_no_output() {
+            let recorded = record(&quiet(ms(2_000)));
+            assert!(
+                !recorded.input_silent,
+                "a quiet room is not a muted microphone"
+            );
+            assert_eq!(recorded.stats.capture_ms, 2_000);
+            assert_eq!(recorded.stats.speech_ms, 0);
+            assert_ne!(route(&recorded, false), AfterStop::Transcribe);
+
+            let mut state = CoordinatorState::new();
+            reject_through_coordinator(&mut state, Instant::now());
+        }
+
+        #[test]
+        fn noise_burst_150ms_no_output() {
+            let mut audio = quiet(ms(512));
+            audio.extend(noise(ms(150)));
+            audio.extend(quiet(ms(800)));
+            let recorded = record(&audio);
+            assert!(
+                recorded.samples.len() > samples(ms(150)),
+                "smoothing let the burst through with its pre-roll and hangover"
+            );
+            assert!(recorded.stats.capture_ms >= 300);
+            assert!(
+                recorded.stats.speech_ms < 200,
+                "only the detector's own frames count: {:?}",
+                recorded.stats
+            );
+            assert_eq!(route(&recorded, false), AfterStop::TooShort);
+
+            let mut state = CoordinatorState::new();
+            reject_through_coordinator(&mut state, Instant::now());
+        }
+
+        #[test]
+        fn zero_samples_no_output() {
+            let recorded = record(&[]);
+            assert!(
+                !recorded.input_silent,
+                "no audio arrived: says nothing about the mic"
+            );
+            assert_eq!(
+                (recorded.stats.capture_ms, recorded.stats.speech_ms),
+                (0, 0)
+            );
+            assert_eq!(route(&recorded, false), AfterStop::NoAudio);
+            assert_eq!(
+                after_stop(false, None, &CaptureStats::default()),
+                AfterStop::NoAudio
+            );
+
+            let mut state = CoordinatorState::new();
+            reject_through_coordinator(&mut state, Instant::now());
+        }
+
+        #[test]
+        fn esc_cancel_no_output() {
+            let recorded = record(&tone(ms(1_500)));
+            assert_eq!(route(&recorded, true), AfterStop::Cancelled);
+
+            // Escape while recording: the coordinator ends the take at once.
+            let mut state = CoordinatorState::new();
+            let t0 = Instant::now();
+            assert!(matches!(
+                state.on_input(ptt_input(true), t0),
+                Some(Effect::Start { .. })
+            ));
+            state.on_cancel(CancelSource::Shortcut);
+            assert_eq!(state.stage, Stage::Idle);
+        }
+
+        #[test]
+        fn short_tap_no_output() {
+            // 250 ms of "speech": long enough for the VAD, too short to type.
+            let recorded = record(&tone(ms(250)));
+            assert!(recorded.stats.capture_ms < 300);
+            assert_eq!(route(&recorded, false), AfterStop::TooShort);
+        }
+
+        #[test]
+        fn idle_after_reject_next_works() {
+            let mut state = CoordinatorState::new();
+            let t0 = Instant::now();
+            let rejected = record(&noise(ms(100)));
+            assert_ne!(route(&rejected, false), AfterStop::Transcribe);
+            reject_through_coordinator(&mut state, t0);
+
+            let mut audio = quiet(ms(300));
+            audio.extend(tone(ms(1_200)));
+            audio.extend(quiet(ms(300)));
+            let next = record(&audio);
+            assert!(next.stats.speech_ms >= 1_000, "{:?}", next.stats);
+            assert_eq!(route(&next, false), AfterStop::Transcribe);
+            let stop = super::ptt_sentence(&mut state, t0 + ms(2_000), ms(1_800));
+            assert!(matches!(stop, Some(Effect::Stop { .. })));
+        }
+    }
+
+    /// RAK-16 M1 S1/S2: the overlay's "cancel this sentence" button names
+    /// the sentence it shows. Only the owner of the overlay can be
+    /// cancelled from it; a click that arrives after the overlay changed hands
+    /// cancels nothing.
+    mod overlay_cancel {
+        use super::*;
+
+        /// A stopped, then B recording behind it and owning the overlay.
+        fn a_then_b_recording(state: &mut CoordinatorState, now: Instant) -> (u64, u64) {
+            let a = ticket_of(&ptt_sentence(state, now, ms(500)));
+            assert_eq!(
+                state.ui_owner,
+                Some(a),
+                "A keeps the overlay after it stops"
+            );
+            assert!(matches!(
+                state.on_input(ptt_input(true), now + ms(600)),
+                Some(Effect::Start { .. })
+            ));
+            state.on_start_result(BINDING, true);
+            assert!(state.queued_recording);
+            let b = state.ui_owner.expect("B owns the overlay once it records");
+            assert!(b > a);
+            (a, b)
+        }
+
+        #[test]
+        fn b_recording_drops_only_b_and_a_gets_the_overlay_back_and_ends_once() {
+            let mut state = CoordinatorState::new();
+            let now = Instant::now();
+            let (a, b) = a_then_b_recording(&mut state, now);
+
+            assert_eq!(state.on_cancel_sentence(b), CancelScope::QueuedRecording);
+            assert_eq!(state.stage, Stage::Processing);
+            assert_eq!(state.in_flight, [a]);
+            assert!(state.cancel_key_armed, "A is still cancellable");
+            // The executor put A's overlay and tray back.
+            state.hand_back_ui(Some(a));
+            assert_eq!(state.ui_owner, Some(a));
+
+            // B's key comes up later: nothing new starts or stops.
+            assert!(state.on_input(ptt_input(false), now + ms(700)).is_none());
+            assert!(state.on_grace_expired().is_none());
+            // A finishes normally, exactly once.
+            assert!(state.on_processing_finished(a));
+            assert_eq!(state.stage, Stage::Idle);
+            assert_eq!(state.ui_owner, None);
+            assert!(!state.on_processing_finished(a), "no second finish");
+        }
+
+        #[test]
+        fn repeated_and_late_clicks_cancel_nothing() {
+            let mut state = CoordinatorState::new();
+            let now = Instant::now();
+            let (a, b) = a_then_b_recording(&mut state, now);
+            assert_eq!(state.on_cancel_sentence(b), CancelScope::QueuedRecording);
+            state.hand_back_ui(Some(a));
+
+            // A second click on B's overlay, and a made-up ID.
+            assert_eq!(state.on_cancel_sentence(b), CancelScope::Ignored);
+            assert_eq!(state.on_cancel_sentence(b + 100), CancelScope::Ignored);
+            assert_eq!(state.in_flight, [a], "A untouched");
+            assert_eq!(state.ui_owner, Some(a));
+
+            // A ends; a late click on its overlay cancels nothing either,
+            // not even the next sentence.
+            assert!(state.on_processing_finished(a));
+            assert_eq!(state.on_cancel_sentence(a), CancelScope::Ignored);
+            let c = ticket_of(&ptt_sentence(&mut state, now + ms(2_000), ms(500)));
+            assert_eq!(state.ui_owner, Some(c));
+            assert_eq!(state.on_cancel_sentence(a), CancelScope::Ignored);
+            assert_eq!(state.on_cancel_sentence(b), CancelScope::Ignored);
+            assert_eq!(state.in_flight, [c], "C untouched");
+        }
+
+        /// A click on A's overlay that arrives after B started (the overlay
+        /// already moved to B) cancels neither A nor B.
+        #[test]
+        fn click_for_a_after_b_took_the_overlay_cancels_nothing() {
+            let mut state = CoordinatorState::new();
+            let now = Instant::now();
+            let (a, b) = a_then_b_recording(&mut state, now);
+            assert_eq!(state.on_cancel_sentence(a), CancelScope::Ignored);
+            assert!(matches!(state.stage, Stage::Recording(_)));
+            assert_eq!(state.in_flight, [a]);
+            assert_eq!(state.ui_owner, Some(b));
+        }
+
+        #[test]
+        fn after_dropping_b_a_can_be_cancelled_from_its_overlay() {
+            let mut state = CoordinatorState::new();
+            let now = Instant::now();
+            let (a, b) = a_then_b_recording(&mut state, now);
+            assert_eq!(state.on_cancel_sentence(b), CancelScope::QueuedRecording);
+            state.hand_back_ui(Some(a));
+            assert_eq!(state.on_cancel_sentence(a), CancelScope::All);
+            assert!(!state.cancel_key_armed);
+            assert_eq!(state.ui_owner, None);
+            // A's pipeline drains as cancelled.
+            assert!(!state.on_processing_finished(a));
+            assert_eq!(state.stage, Stage::Idle);
+        }
+
+        /// A ended before its overlay could be handed back: it is not shown
+        /// again, and no click can reach it.
+        #[test]
+        fn a_already_ended_is_not_revived() {
+            let mut state = CoordinatorState::new();
+            let now = Instant::now();
+            let (a, b) = a_then_b_recording(&mut state, now);
+            assert_eq!(state.on_cancel_sentence(b), CancelScope::QueuedRecording);
+            state.hand_back_ui(None);
+            assert_eq!(state.ui_owner, None);
+            assert_eq!(state.on_cancel_sentence(a), CancelScope::Ignored);
+            // A's finish was already queued; a stale hand-back for a finished
+            // sentence is refused too.
+            assert!(state.on_processing_finished(a));
+            state.hand_back_ui(Some(a));
+            assert_eq!(state.ui_owner, None);
+        }
+
+        /// B stopped and waiting its turn behind A: only B is withdrawn.
+        #[test]
+        fn b_waiting_behind_a_is_withdrawn_alone() {
+            let mut state = CoordinatorState::new();
+            let now = Instant::now();
+            let a = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+            let b = ticket_of(&ptt_sentence(&mut state, now + ms(600), ms(500)));
+            assert_eq!(state.ui_owner, Some(b));
+            assert_eq!(state.on_cancel_sentence(b), CancelScope::QueuedSentence(b));
+            // B was still waiting, so the executor took it out of line.
+            state.on_withdrawn(b);
+            assert_eq!(
+                state.in_flight,
+                [a, b],
+                "B reports back when its pipeline ends"
+            );
+            assert!(state.cancel_key_armed, "A is still cancellable");
+            state.hand_back_ui(Some(a));
+            assert_eq!(state.ui_owner, Some(a));
+            assert_eq!(state.on_cancel_sentence(b), CancelScope::Ignored, "repeat");
+
+            // B's pipeline ends (its wait for the turn returns false).
+            assert!(!state.on_processing_finished(b));
+            assert_eq!(state.in_flight, [a]);
+            assert_eq!(state.ui_owner, Some(a));
+            // A ends normally, once.
+            state.on_processing_finished(a);
+            assert_eq!(state.stage, Stage::Idle);
+            assert!(!state.cancel_key_armed);
+        }
+
+        /// The withdrawn B no longer keeps the cancel key armed once A ends,
+        /// and the survivor for the hand-back is never the withdrawn one.
+        #[test]
+        fn withdrawn_sentence_is_not_a_survivor() {
+            let mut state = CoordinatorState::new();
+            let now = Instant::now();
+            let a = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+            let b = ticket_of(&ptt_sentence(&mut state, now + ms(600), ms(500)));
+            assert_eq!(state.on_cancel_sentence(b), CancelScope::QueuedSentence(b));
+            state.on_withdrawn(b);
+            assert_eq!(state.survivor(), Some(a));
+            state.on_processing_finished(a);
+            assert_eq!(state.survivor(), None);
+            assert!(
+                !state.cancel_key_armed,
+                "only the withdrawn B is left: nothing to cancel"
+            );
+            state.on_processing_finished(b);
+            assert_eq!(state.stage, Stage::Idle);
+        }
+
+        /// B's turn already came (A gave it up; A's report is still on the
+        /// way): B is not withdrawn mid-run, the executor cancels what is left
+        /// instead, and nothing earlier is live any more.
+        #[test]
+        fn b_whose_turn_came_is_cancelled_in_full_not_withdrawn() {
+            let mut state = CoordinatorState::new();
+            let now = Instant::now();
+            let a = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+            let b = ticket_of(&ptt_sentence(&mut state, now + ms(600), ms(500)));
+            assert_eq!(state.on_cancel_sentence(b), CancelScope::QueuedSentence(b));
+            // Executor: Withdrawal::HasTurn.
+            assert_eq!(state.on_cancel(CancelSource::Explicit), CancelScope::All);
+            assert!(state.withdrawn.is_empty());
+            assert!(!state.is_live(b));
+            assert!(!state.cancel_key_armed);
+            assert!(!state.on_processing_finished(a));
+            assert!(!state.on_processing_finished(b));
+            assert_eq!(state.stage, Stage::Idle);
+        }
+
+        /// Alone, the overlay's button cancels the whole dictation as before,
+        /// whether recording or processing; tray and CLI stay "cancel all".
+        #[test]
+        fn single_sentence_and_cancel_all() {
+            let mut state = CoordinatorState::new();
+            let now = Instant::now();
+            assert!(matches!(
+                state.on_input(ptt_input(true), now),
+                Some(Effect::Start { .. })
+            ));
+            state.on_start_result(BINDING, true);
+            let a = state.ui_owner.unwrap();
+            assert_eq!(state.on_cancel_sentence(a), CancelScope::All);
+            assert_eq!(state.stage, Stage::Idle);
+
+            let a = ticket_of(&ptt_sentence(&mut state, now + ms(1_000), ms(500)));
+            assert_eq!(state.on_cancel_sentence(a), CancelScope::All);
+            state.on_processing_finished(a);
+
+            // Tray/CLI: everything, also with a queued take.
+            let (a, _b) = a_then_b_recording(&mut state, now + ms(3_000));
+            assert_eq!(state.on_cancel(CancelSource::Explicit), CancelScope::All);
+            assert_eq!(state.ui_owner, None);
+            assert_eq!(state.in_flight, [a]);
+        }
+
+        /// The cancel shortcut's discard also hands the overlay back.
+        #[test]
+        fn shortcut_discard_clears_b_as_owner() {
+            let mut state = CoordinatorState::new();
+            let now = Instant::now();
+            let (a, b) = a_then_b_recording(&mut state, now);
+            assert_eq!(
+                state.on_cancel(CancelSource::Shortcut),
+                CancelScope::QueuedRecording
+            );
+            assert_eq!(state.ui_owner, None);
+            state.hand_back_ui(state.survivor());
+            assert_eq!(state.ui_owner, Some(a));
+            assert_eq!(state.on_cancel_sentence(b), CancelScope::Ignored);
+        }
+
+        /// RAK-16 M1 QA (aae908b): an overlay state carries the owner its
+        /// producer fixed (session and ticket) and is applied only while
+        /// that session still owns the overlay. The screen below applies
+        /// states in main-thread order the way `overlay.rs` does; the click
+        /// sends whatever ticket the shown state came with.
+        mod producer_owned_states {
+            use super::*;
+            use crate::overlay::{OverlayOwner, OverlayShow};
+
+            #[derive(Default)]
+            struct Screen {
+                /// `actions::UI_SESSION`: the session owning the overlay.
+                ui_session: u64,
+                shown: Option<OverlayShow>,
+                text: (String, String),
+                live_phase: Option<(&'static str, &'static str)>,
+                ready: bool,
+            }
+
+            impl Screen {
+                /// A show as applied on the main thread.
+                fn apply(&mut self, owner: OverlayOwner, state: &str) {
+                    if owner.is_current(self.ui_session) {
+                        self.shown = Some(owner.show(state));
+                        if state == "recording" || state == "streaming" {
+                            self.text = (String::new(), String::new());
+                            self.ready = false;
+                            if state == "streaming" {
+                                self.live_phase = Some(("listening", "transcribing"));
+                            }
+                        }
+                    }
+                }
+
+                fn apply_stream_text(
+                    &mut self,
+                    owner: OverlayOwner,
+                    committed: &str,
+                    tentative: &str,
+                ) {
+                    if self.shown.as_ref().and_then(|s| s.owner) == Some(owner) {
+                        self.text = (committed.to_string(), tentative.to_string());
+                    }
+                }
+
+                fn apply_stream_phase(
+                    &mut self,
+                    owner: OverlayOwner,
+                    phase: &'static str,
+                    kind: &'static str,
+                ) {
+                    if self.shown.as_ref().and_then(|s| s.owner) == Some(owner) {
+                        self.live_phase = Some((phase, kind));
+                    }
+                }
+
+                fn apply_ready(&mut self, owner: OverlayOwner) {
+                    if self.shown.as_ref().and_then(|s| s.owner) == Some(owner) {
+                        self.ready = true;
+                    }
+                }
+
+                fn phase(&self) -> &str {
+                    self.shown.as_ref().map_or("hidden", |s| s.state.as_str())
+                }
+
+                /// The ticket the × sends (none: it does nothing).
+                fn click(&self) -> Option<u64> {
+                    self.shown
+                        .as_ref()
+                        .and_then(|s| s.owner)
+                        .and_then(|o| o.sentence)
+                }
+            }
+
+            fn owner(session: u64, ticket: u64) -> OverlayOwner {
+                OverlayOwner {
+                    session,
+                    sentence: Some(ticket),
+                }
+            }
+
+            /// QA's A→B order: A passed `owns_ui(A)` and produced its
+            /// processing state; B's start took the overlay before that state
+            /// was applied. Either main-thread order of A's and B's shows.
+            #[test]
+            fn stale_a_phase_never_reaches_b_overlay_or_its_ticket() {
+                for b_show_first in [false, true] {
+                    let mut state = CoordinatorState::new();
+                    let now = Instant::now();
+                    let mut screen = Screen::default();
+                    let (session_a, session_b) = (1, 2);
+
+                    let a = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+                    screen.ui_session = session_a;
+                    screen.apply(owner(session_a, a), "recording");
+                    screen.apply(owner(session_a, a), "transcribing");
+                    // A's worker decides to show processing (fixed owner A).
+                    let a_processing = owner(session_a, a);
+
+                    // B starts: the overlay is B's from here.
+                    assert!(matches!(
+                        state.on_input(ptt_input(true), now + ms(600)),
+                        Some(Effect::Start { .. })
+                    ));
+                    state.on_start_result(BINDING, true);
+                    let b = state.ui_owner.expect("B owns the overlay");
+                    screen.ui_session = session_b;
+
+                    if b_show_first {
+                        screen.apply(owner(session_b, b), "recording");
+                        screen.apply(a_processing, "processing");
+                        assert_eq!((screen.phase(), screen.click()), ("recording", Some(b)));
+                    } else {
+                        screen.apply(a_processing, "processing");
+                        // A's last admitted state is still up, with A's own
+                        // ticket: a click there is stale and cancels nothing.
+                        assert_eq!((screen.phase(), screen.click()), ("transcribing", Some(a)));
+                        assert_eq!(
+                            state.on_cancel_sentence(screen.click().unwrap()),
+                            CancelScope::Ignored
+                        );
+                        assert_eq!(state.in_flight, [a]);
+                        assert!(matches!(state.stage, Stage::Recording(_)));
+                        screen.apply(owner(session_b, b), "recording");
+                        assert_eq!((screen.phase(), screen.click()), ("recording", Some(b)));
+                    }
+                    assert_ne!(screen.phase(), "processing", "A's stale phase never shows");
+
+                    // The × on what is shown (B recording) drops only B.
+                    assert_eq!(
+                        state.on_cancel_sentence(screen.click().unwrap()),
+                        CancelScope::QueuedRecording
+                    );
+                    assert_eq!(state.in_flight, [a], "A survives");
+                    assert_eq!(state.stage, Stage::Processing);
+                    state.hand_back_ui(Some(a));
+                    assert!(state.on_processing_finished(a), "A ends once");
+                    assert_eq!(state.stage, Stage::Idle);
+                }
+            }
+
+            /// QA's B→C order: A is done, B processes with its turn and C
+            /// records. B's processing state produced before C started is
+            /// applied after: it never takes C's ticket, so no click on what
+            /// is shown can drop C by mistake.
+            #[test]
+            fn stale_b_phase_never_carries_c_ticket() {
+                for c_show_first in [false, true] {
+                    let mut state = CoordinatorState::new();
+                    let now = Instant::now();
+                    let mut screen = Screen::default();
+                    let (session_a, session_b, session_c) = (1, 2, 3);
+
+                    let a = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+                    screen.ui_session = session_a;
+                    screen.apply(owner(session_a, a), "transcribing");
+                    let b = ticket_of(&ptt_sentence(&mut state, now + ms(600), ms(500)));
+                    screen.ui_session = session_b;
+                    screen.apply(owner(session_b, b), "recording");
+                    screen.apply(owner(session_b, b), "transcribing");
+                    state.on_processing_finished(a);
+                    assert_eq!(state.in_flight, [b], "B is current");
+                    let b_processing = owner(session_b, b);
+
+                    // C starts recording behind B.
+                    assert!(matches!(
+                        state.on_input(ptt_input(true), now + ms(2_000)),
+                        Some(Effect::Start { .. })
+                    ));
+                    state.on_start_result(BINDING, true);
+                    let c = state.ui_owner.expect("C owns the overlay");
+                    assert_ne!(c, b);
+                    screen.ui_session = session_c;
+
+                    if c_show_first {
+                        screen.apply(owner(session_c, c), "recording");
+                        screen.apply(b_processing, "processing");
+                    } else {
+                        screen.apply(b_processing, "processing");
+                        assert_eq!((screen.phase(), screen.click()), ("transcribing", Some(b)));
+                        // Two late clicks on B's overlay, with B's own ticket.
+                        for _ in 0..2 {
+                            assert_eq!(
+                                state.on_cancel_sentence(screen.click().unwrap()),
+                                CancelScope::Ignored
+                            );
+                        }
+                        assert_eq!(state.in_flight, [b]);
+                        screen.apply(owner(session_c, c), "recording");
+                    }
+                    assert_eq!((screen.phase(), screen.click()), ("recording", Some(c)));
+                    // B is still live and current; nothing has dropped C.
+                    assert!(state.is_live(b));
+                    assert!(matches!(state.stage, Stage::Recording(_)));
+                    assert_eq!(state.recording_ticket, Some(c));
+                    // Only a click on C's own overlay drops C, and only C.
+                    assert_eq!(
+                        state.on_cancel_sentence(screen.click().unwrap()),
+                        CancelScope::QueuedRecording
+                    );
+                    assert!(state.is_live(b), "B survives");
+                }
+            }
+
+            /// After a full cancel, or a discarded take with nobody to hand
+            /// the overlay back to, no sentence owns it (`release_ui_owner`):
+            /// a state any of them still had queued is dropped.
+            #[test]
+            fn states_queued_before_the_overlay_was_released_stay_dropped() {
+                let mut state = CoordinatorState::new();
+                let now = Instant::now();
+                let mut screen = Screen::default();
+                let a = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+                screen.ui_session = 1;
+                screen.apply(owner(1, a), "transcribing");
+                let a_processing = owner(1, a);
+                assert_eq!(state.on_cancel(CancelSource::Explicit), CancelScope::All);
+                // cancel_all_dictation_work: release, then hide.
+                screen.ui_session = 0;
+                screen.shown = None;
+                screen.apply(a_processing, "processing");
+                assert_eq!((screen.phase(), screen.click()), ("hidden", None));
+                // The next recording owns it as usual.
+                screen.ui_session = 2;
+                screen.apply(owner(2, a + 1), "recording");
+                assert_eq!(screen.phase(), "recording");
+                // A notice names no sentence: its × does nothing.
+                screen.shown = Some(OverlayShow {
+                    state: "notice".into(),
+                    owner: None,
+                });
+                assert_eq!(screen.click(), None);
+            }
+
+            /// Live A is cancelled and independent Live B starts streaming:
+            /// late text, phase, and recording-ready from A are dropped by
+            /// owner check, so B's panel stays clean and × cancels only B.
+            #[test]
+            fn stale_live_a_text_phase_and_ready_never_reach_live_b_or_its_cancel() {
+                let mut state = CoordinatorState::new();
+                let now = Instant::now();
+                let mut screen = Screen::default();
+                let (session_a, session_b) = (1, 2);
+
+                assert!(matches!(
+                    state.on_input(ptt_input(true), now),
+                    Some(Effect::Start { .. })
+                ));
+                state.on_start_result(BINDING, true);
+                let a = state.ui_owner.expect("A owns the overlay");
+                let owner_a = owner(session_a, a);
+                screen.ui_session = session_a;
+                screen.apply(owner_a, "streaming");
+
+                // Cancel Live A via ×.
+                assert_eq!(state.on_cancel_sentence(a), CancelScope::All);
+                screen.ui_session = 0;
+                screen.shown = None;
+
+                // Start independent Live B.
+                assert!(matches!(
+                    state.on_input(ptt_input(true), now + ms(100)),
+                    Some(Effect::Start { .. })
+                ));
+                state.on_start_result(BINDING, true);
+                let b = state.ui_owner.expect("B owns the overlay");
+                assert_ne!(a, b);
+                let owner_b = owner(session_b, b);
+                screen.ui_session = session_b;
+                screen.apply(owner_b, "streaming");
+
+                // Deliver late A text, phase, and ready after B is shown.
+                screen.apply_stream_text(owner_a, "OLD A:", "alpha");
+                screen.apply_stream_phase(owner_a, "working", "polishing");
+                screen.apply_ready(owner_a);
+
+                assert_eq!(screen.text, (String::new(), String::new()));
+                assert_eq!(screen.live_phase, Some(("listening", "transcribing")));
+                assert!(!screen.ready);
+                assert_eq!(screen.click(), Some(b));
+
+                // Clicking × cancels B (not A, and nothing else).
+                assert_eq!(
+                    state.on_cancel_sentence(screen.click().unwrap()),
+                    CancelScope::All
+                );
+            }
+
+            /// A handed back after B is dropped: its own record names it, so
+            /// its overlay follows its later phases and ends; a stale state of
+            /// the dropped B can't come back, and a click cancels A alone.
+            #[test]
+            fn handed_back_a_follows_its_phases_and_b_stays_gone() {
+                let mut state = CoordinatorState::new();
+                let now = Instant::now();
+                let mut screen = Screen::default();
+                let (session_a, session_b) = (1, 2);
+                let a = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+                screen.ui_session = session_a;
+                screen.apply(owner(session_a, a), "transcribing");
+                assert!(matches!(
+                    state.on_input(ptt_input(true), now + ms(600)),
+                    Some(Effect::Start { .. })
+                ));
+                state.on_start_result(BINDING, true);
+                let b = state.ui_owner.unwrap();
+                screen.ui_session = session_b;
+                let b_recording = owner(session_b, b);
+                screen.apply(b_recording, "recording");
+
+                assert_eq!(
+                    state.on_cancel_sentence(screen.click().unwrap()),
+                    CancelScope::QueuedRecording
+                );
+                // restore_sentence_ui: A's session owns the overlay again and
+                // shows A's real phase with A's own ticket.
+                state.hand_back_ui(Some(a));
+                screen.ui_session = session_a;
+                screen.apply(owner(session_a, a), "transcribing");
+                // A state B had queued arrives late: dropped.
+                screen.apply(b_recording, "recording");
+                assert_eq!((screen.phase(), screen.click()), ("transcribing", Some(a)));
+                screen.apply(owner(session_a, a), "processing");
+                assert_eq!((screen.phase(), screen.click()), ("processing", Some(a)));
+                // Repeated clicks on B's old ticket cancel nothing.
+                assert_eq!(state.on_cancel_sentence(b), CancelScope::Ignored);
+                assert_eq!(
+                    state.on_cancel_sentence(screen.click().unwrap()),
+                    CancelScope::All
+                );
+                assert_eq!(state.on_cancel_sentence(a), CancelScope::Ignored, "repeat");
+            }
+        }
+
+        /// A failed queued start keeps whichever sentence still owns the UI.
+        #[test]
+        fn failed_queued_start_leaves_ownership_to_the_executor() {
+            let mut state = CoordinatorState::new();
+            let now = Instant::now();
+            let a = ticket_of(&ptt_sentence(&mut state, now, ms(500)));
+            assert!(matches!(
+                state.on_input(ptt_input(true), now + ms(600)),
+                Some(Effect::Start { .. })
+            ));
+            state.on_start_result(BINDING, false);
+            assert_eq!(state.ui_owner, Some(a), "unchanged until the executor says");
+            state.hand_back_ui(None);
+            assert_eq!(state.ui_owner, None);
+        }
     }
 }

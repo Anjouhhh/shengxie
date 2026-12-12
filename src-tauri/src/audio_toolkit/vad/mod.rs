@@ -52,6 +52,13 @@ pub trait VoiceActivityDetector: Send + Sync {
         None
     }
 
+    /// Frames the underlying detector judged voiced since the last
+    /// [`reset`](Self::reset), before any pre-roll or hangover smoothing.
+    /// Detectors that don't track it return None.
+    fn voiced_frames(&self) -> Option<u64> {
+        None
+    }
+
     fn reset(&mut self) {}
 }
 
