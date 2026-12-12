@@ -2823,6 +2823,9 @@ mod tests {
                 /// `actions::UI_SESSION`: the session owning the overlay.
                 ui_session: u64,
                 shown: Option<OverlayShow>,
+                text: (String, String),
+                live_phase: Option<(&'static str, &'static str)>,
+                ready: bool,
             }
 
             impl Screen {
@@ -2830,6 +2833,41 @@ mod tests {
                 fn apply(&mut self, owner: OverlayOwner, state: &str) {
                     if owner.is_current(self.ui_session) {
                         self.shown = Some(owner.show(state));
+                        if state == "recording" || state == "streaming" {
+                            self.text = (String::new(), String::new());
+                            self.ready = false;
+                            if state == "streaming" {
+                                self.live_phase = Some(("listening", "transcribing"));
+                            }
+                        }
+                    }
+                }
+
+                fn apply_stream_text(
+                    &mut self,
+                    owner: OverlayOwner,
+                    committed: &str,
+                    tentative: &str,
+                ) {
+                    if self.shown.as_ref().and_then(|s| s.owner) == Some(owner) {
+                        self.text = (committed.to_string(), tentative.to_string());
+                    }
+                }
+
+                fn apply_stream_phase(
+                    &mut self,
+                    owner: OverlayOwner,
+                    phase: &'static str,
+                    kind: &'static str,
+                ) {
+                    if self.shown.as_ref().and_then(|s| s.owner) == Some(owner) {
+                        self.live_phase = Some((phase, kind));
+                    }
+                }
+
+                fn apply_ready(&mut self, owner: OverlayOwner) {
+                    if self.shown.as_ref().and_then(|s| s.owner) == Some(owner) {
+                        self.ready = true;
                     }
                 }
 
@@ -2839,7 +2877,10 @@ mod tests {
 
                 /// The ticket the × sends (none: it does nothing).
                 fn click(&self) -> Option<u64> {
-                    self.shown.as_ref().and_then(|s| s.sentence)
+                    self.shown
+                        .as_ref()
+                        .and_then(|s| s.owner)
+                        .and_then(|o| o.sentence)
                 }
             }
 
@@ -2998,9 +3039,63 @@ mod tests {
                 // A notice names no sentence: its × does nothing.
                 screen.shown = Some(OverlayShow {
                     state: "notice".into(),
-                    sentence: None,
+                    owner: None,
                 });
                 assert_eq!(screen.click(), None);
+            }
+
+            /// Live A is cancelled and independent Live B starts streaming:
+            /// late text, phase, and recording-ready from A are dropped by
+            /// owner check, so B's panel stays clean and × cancels only B.
+            #[test]
+            fn stale_live_a_text_phase_and_ready_never_reach_live_b_or_its_cancel() {
+                let mut state = CoordinatorState::new();
+                let now = Instant::now();
+                let mut screen = Screen::default();
+                let (session_a, session_b) = (1, 2);
+
+                assert!(matches!(
+                    state.on_input(ptt_input(true), now),
+                    Some(Effect::Start { .. })
+                ));
+                state.on_start_result(BINDING, true);
+                let a = state.ui_owner.expect("A owns the overlay");
+                let owner_a = owner(session_a, a);
+                screen.ui_session = session_a;
+                screen.apply(owner_a, "streaming");
+
+                // Cancel Live A via ×.
+                assert_eq!(state.on_cancel_sentence(a), CancelScope::All);
+                screen.ui_session = 0;
+                screen.shown = None;
+
+                // Start independent Live B.
+                assert!(matches!(
+                    state.on_input(ptt_input(true), now + ms(100)),
+                    Some(Effect::Start { .. })
+                ));
+                state.on_start_result(BINDING, true);
+                let b = state.ui_owner.expect("B owns the overlay");
+                assert_ne!(a, b);
+                let owner_b = owner(session_b, b);
+                screen.ui_session = session_b;
+                screen.apply(owner_b, "streaming");
+
+                // Deliver late A text, phase, and ready after B is shown.
+                screen.apply_stream_text(owner_a, "OLD A:", "alpha");
+                screen.apply_stream_phase(owner_a, "working", "polishing");
+                screen.apply_ready(owner_a);
+
+                assert_eq!(screen.text, (String::new(), String::new()));
+                assert_eq!(screen.live_phase, Some(("listening", "transcribing")));
+                assert!(!screen.ready);
+                assert_eq!(screen.click(), Some(b));
+
+                // Clicking × cancels B (not A, and nothing else).
+                assert_eq!(
+                    state.on_cancel_sentence(screen.click().unwrap()),
+                    CancelScope::All
+                );
             }
 
             /// A handed back after B is dropped: its own record names it, so

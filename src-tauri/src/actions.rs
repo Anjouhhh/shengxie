@@ -97,7 +97,7 @@ fn finish_without_text(
             Notice::new(NoticeCode::MicrophoneSilent, NoticeSource::Dictation),
         );
         if owns_ui(session) {
-            set_tray_state(app, TrayIconState::Idle);
+            set_tray_state(app, TrayIconState::Idle, Some(owner));
         }
     } else {
         release_ui(app, owner);
@@ -194,7 +194,6 @@ pub fn restore_sentence_ui(app: &AppHandle, ticket: u64) -> bool {
     };
     sentence.restored = true;
     UI_SESSION.store(sentence.session, Ordering::SeqCst);
-    set_tray_state(app, TrayIconState::Transcribing);
     // Its own ticket, from its own record. A sentence that had the Live panel
     // gets the compact form back (its live text went with the panel), and its
     // later phases follow in that form (see `show_processing_phase`).
@@ -202,6 +201,7 @@ pub fn restore_sentence_ui(app: &AppHandle, ticket: u64) -> bool {
         session: sentence.session,
         sentence: Some(ticket),
     };
+    set_tray_state(app, TrayIconState::Transcribing, Some(owner));
     match sentence.phase {
         UiPhase::Transcribing => show_transcribing_overlay(app, owner),
         UiPhase::Processing => show_processing_overlay(app, owner),
@@ -233,7 +233,7 @@ fn show_processing_phase(
         return;
     }
     match processing_display(use_streaming_overlay, restored) {
-        ProcessingDisplay::LivePanel => tm.emit_stream_working(StreamWorkKind::Polishing),
+        ProcessingDisplay::LivePanel => tm.emit_stream_working(owner, StreamWorkKind::Polishing),
         ProcessingDisplay::Compact => show_processing_overlay(app, owner),
     }
 }
@@ -287,14 +287,12 @@ pub fn sentence_ended(app: &AppHandle, ticket: u64) {
     let sentence = sentences.remove(index);
     drop(sentences);
     if sentence.restored && owns_ui(sentence.session) {
-        utils::hide_overlay_for(
-            app,
-            OverlayOwner {
-                session: sentence.session,
-                sentence: Some(ticket),
-            },
-        );
-        set_tray_state(app, TrayIconState::Idle);
+        let owner = OverlayOwner {
+            session: sentence.session,
+            sentence: Some(ticket),
+        };
+        utils::hide_overlay_for(app, owner);
+        set_tray_state(app, TrayIconState::Idle, Some(owner));
     }
 }
 
@@ -303,7 +301,7 @@ fn release_ui(app: &AppHandle, owner: OverlayOwner) {
     end_ui(owner.session);
     if owns_ui(owner.session) {
         utils::hide_overlay_for(app, owner);
-        set_tray_state(app, TrayIconState::Idle);
+        set_tray_state(app, TrayIconState::Idle, Some(owner));
     }
 }
 
@@ -845,7 +843,7 @@ impl ShortcutAction for TranscribeAction {
         };
         UI_SESSION.store(session, Ordering::SeqCst);
         let tray_started = Instant::now();
-        set_tray_state(app, TrayIconState::Recording);
+        set_tray_state(app, TrayIconState::Recording, Some(owner));
         let tray_elapsed = tray_started.elapsed();
 
         // Get the microphone mode to determine audio feedback timing
@@ -882,7 +880,7 @@ impl ShortcutAction for TranscribeAction {
             debug!("Earlier sentence still processing; recording without live decode");
         }
         if !queued && live_decode(expected_model, settings.long_form_chunking) != LiveDecode::None {
-            tm.start_stream();
+            tm.start_stream(owner);
             LIVE_DECODE_SESSION.store(session, Ordering::SeqCst);
         }
         let plan_elapsed = plan_started.elapsed();
@@ -948,7 +946,7 @@ impl ShortcutAction for TranscribeAction {
                     }
 
                     debug!("Microphone is receiving samples; recording is ready");
-                    utils::emit_recording_ready(&app_clone);
+                    utils::emit_recording_ready(&app_clone, owner);
 
                     // The start chime is a readiness cue, so it must follow the
                     // first real input callback rather than Stream::play() or a
@@ -979,7 +977,7 @@ impl ShortcutAction for TranscribeAction {
             if !queued {
                 tm.cancel_stream();
             }
-            set_tray_state(app, TrayIconState::Idle);
+            set_tray_state(app, TrayIconState::Idle, Some(owner));
             if let Some(err) = recording_error {
                 notices::raise_for(
                     app,
@@ -1029,7 +1027,7 @@ impl ShortcutAction for TranscribeAction {
             sentence: ticket,
         };
 
-        set_tray_state(app, TrayIconState::Transcribing);
+        set_tray_state(app, TrayIconState::Transcribing, Some(owner));
         // Stop should give immediate visual feedback. Live streaming can keep
         // the larger panel, but it still switches from listening to a working
         // spinner while the stream finalizes. Non-streaming paths use the
@@ -1040,7 +1038,7 @@ impl ShortcutAction for TranscribeAction {
         let use_streaming_overlay =
             should_use_streaming_overlay(style, owns_stream && tm.is_streaming());
         if use_streaming_overlay {
-            tm.emit_stream_working(StreamWorkKind::Transcribing);
+            tm.emit_stream_working(owner, StreamWorkKind::Transcribing);
         } else {
             show_transcribing_overlay(app, owner);
         }
@@ -1330,9 +1328,11 @@ impl ShortcutAction for TranscribeAction {
                                             }
                                             (false, None) => {}
                                         }
-                                        if this_owns_ui() {
-                                            set_tray_state(&ah_clone, TrayIconState::Idle);
-                                        }
+                                        set_tray_state(
+                                            &ah_clone,
+                                            TrayIconState::Idle,
+                                            Some(owner),
+                                        );
                                         emit_transcription_complete(
                                             &ah_clone,
                                             outcome,
@@ -1386,9 +1386,7 @@ impl ShortcutAction for TranscribeAction {
                                     error!("Failed to save failed history entry: {}", save_err);
                                 }
                             }
-                            if owns_ui(session) {
-                                set_tray_state(&ah, TrayIconState::Idle);
-                            }
+                            set_tray_state(&ah, TrayIconState::Idle, Some(owner));
                             emit_transcription_complete(
                                 &ah,
                                 TranscriptionOutcome::Failed,

@@ -73,6 +73,7 @@ pub struct ModelStateEvent {
 /// volatile suffix the model may still rewrite.
 #[derive(Clone, Debug, Serialize, Deserialize, Type, tauri_specta::Event)]
 pub struct StreamTextEvent {
+    pub owner: overlay::OverlayOwner,
     pub committed: String,
     pub tentative: String,
 }
@@ -100,6 +101,7 @@ pub enum StreamWorkKind {
 /// Emitted to switch the streaming overlay to a working spinner.
 #[derive(Clone, Debug, Serialize, Deserialize, Type, tauri_specta::Event)]
 pub struct StreamPhaseEvent {
+    pub owner: overlay::OverlayOwner,
     pub phase: StreamPhase,
     /// Present only when `phase` is `Working`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -854,7 +856,7 @@ impl TranscriptionManager {
     /// worker idles until finalize/cancel and reports `None` so the caller
     /// falls back to batch transcription. Frames sent before the decode begins
     /// queue on the channel and are not lost.
-    pub fn start_stream(&self) {
+    pub fn start_stream(&self, owner: overlay::OverlayOwner) {
         if self.router.is_open() || self.active_stream_worker.load(Ordering::Acquire) != 0 {
             warn!("start_stream called while a stream worker is already active");
             return;
@@ -872,7 +874,7 @@ impl TranscriptionManager {
         self.stream_active.store(false, Ordering::Release);
 
         let manager = self.clone();
-        thread::spawn(move || manager.run_stream_worker(rx, cancelled, worker_id));
+        thread::spawn(move || manager.run_stream_worker(rx, cancelled, worker_id, owner));
     }
 
     fn run_stream_worker(
@@ -880,6 +882,7 @@ impl TranscriptionManager {
         rx: mpsc::Receiver<StreamCmd>,
         cancelled: Arc<AtomicBool>,
         worker_id: u64,
+        owner: overlay::OverlayOwner,
     ) {
         let _worker = StreamWorkerGuard {
             worker_id,
@@ -925,7 +928,7 @@ impl TranscriptionManager {
             ModelTraits::of(&info),
             get_settings(&self.app_handle).long_form_chunking,
         );
-        let Some(mut session) = LiveSession::begin(self, mode, &info, &model_id) else {
+        let Some(mut session) = LiveSession::begin(self, mode, &info, &model_id, owner) else {
             // Nothing to decode live: the recording is transcribed in batch.
             self.router.clear();
             drain_until_finalize(rx);
@@ -1010,12 +1013,19 @@ impl TranscriptionManager {
     }
 
     /// Emit a working-phase event to the streaming overlay (spinner + label).
-    pub fn emit_stream_working(&self, kind: StreamWorkKind) {
-        let _ = StreamPhaseEvent {
-            phase: StreamPhase::Working,
-            kind: Some(kind),
-        }
-        .emit(&self.app_handle);
+    pub fn emit_stream_working(&self, owner: overlay::OverlayOwner, kind: StreamWorkKind) {
+        let handle = self.app_handle.clone();
+        let _ = self.app_handle.run_on_main_thread(move || {
+            if !overlay::owner_admitted(Some(owner)) {
+                return;
+            }
+            let _ = StreamPhaseEvent {
+                owner,
+                phase: StreamPhase::Working,
+                kind: Some(kind),
+            }
+            .emit(&handle);
+        });
     }
 
     /// Transcribe a whole clip in batch: a re-transcribed history entry, or
@@ -1634,12 +1644,23 @@ fn agreed(mut detected: impl Iterator<Item = Option<String>>) -> Option<String> 
         .filter(|first| detected.all(|language| language.as_ref() == Some(first)))
 }
 
-fn emit_stream_text(app_handle: &AppHandle, committed: &str, tentative: &str) {
-    let _ = StreamTextEvent {
+fn emit_stream_text(
+    app_handle: &AppHandle,
+    owner: overlay::OverlayOwner,
+    committed: &str,
+    tentative: &str,
+) {
+    let handle = app_handle.clone();
+    let event = StreamTextEvent {
+        owner,
         committed: committed.to_string(),
         tentative: tentative.to_string(),
-    }
-    .emit(app_handle);
+    };
+    let _ = app_handle.run_on_main_thread(move || {
+        if overlay::owner_admitted(Some(owner)) {
+            let _ = event.emit(&handle);
+        }
+    });
 }
 
 fn lock_perf(perf: &Mutex<StreamPerf>) -> MutexGuard<'_, StreamPerf> {

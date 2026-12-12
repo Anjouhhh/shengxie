@@ -531,7 +531,9 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
 /// names it). Fixed by the producer when it decides to show a phase, and
 /// carried unchanged to the screen (RAK-16): nothing fills it in later from
 /// whatever sentence happens to be current.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type,
+)]
 pub struct OverlayOwner {
     pub session: u64,
     pub sentence: Option<u64>,
@@ -547,28 +549,28 @@ impl OverlayOwner {
         self.session == ui_session
     }
 
-    /// The `show-overlay` payload: the state with the ticket it belongs to, in
-    /// one event, so the overlay can never pair a state with another
-    /// sentence's ticket.
+    /// The `show-overlay` payload: the state with the owner that produced
+    /// it, in one event, so the overlay can never pair a state, stream
+    /// update or ready signal with another sentence's ticket.
     pub fn show(self, state: &str) -> OverlayShow {
         OverlayShow {
             state: state.to_string(),
-            sentence: self.sentence,
+            owner: Some(self),
         }
     }
 }
 
-/// One `show-overlay` event: a state and the sentence it shows (none for a
+/// One `show-overlay` event: a state and the owner it shows (`None` for a
 /// notice, which has no cancel button).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct OverlayShow {
     pub state: String,
-    pub sentence: Option<u64>,
+    pub owner: Option<OverlayOwner>,
 }
 
 /// Whether `owner` still owns the overlay. Runs on the main thread, where
 /// every show and owner-scoped hide is applied in order.
-fn owner_admitted(owner: Option<OverlayOwner>) -> bool {
+pub(crate) fn owner_admitted(owner: Option<OverlayOwner>) -> bool {
     match owner {
         None => true,
         Some(owner) => {
@@ -631,7 +633,7 @@ fn show_overlay_state_on_main(app_handle: &AppHandle, show: OverlayShow) {
     if let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") {
         // Invalidate any delayed hide still in flight from a previous session
         // (see `hide_recording_overlay`).
-        OVERLAY_SHOW_GENERATION.fetch_add(1, Ordering::SeqCst);
+        note_overlay_shown(&OVERLAY_SHOW_GENERATION);
 
         #[cfg(target_os = "linux")]
         let shown_with_layer_shell = if LAYER_SHELL_ACTIVE.load(Ordering::SeqCst) {
@@ -716,17 +718,21 @@ fn show_overlay_state_on_main(app_handle: &AppHandle, show: OverlayShow) {
 /// Notify the visible recording overlay that the input stream has delivered its
 /// first sample chunk. Audio feedback uses the same backend readiness signal,
 /// but this targeted event is skipped when overlays are disabled.
-pub fn emit_recording_ready(app_handle: &AppHandle) {
+pub fn emit_recording_ready(app_handle: &AppHandle, owner: OverlayOwner) {
     if !OVERLAY_ENABLED.load(Ordering::Relaxed) {
         return;
     }
 
     // Showing the overlay is also queued onto the main thread. Queue readiness
     // there as well so a very fast always-on stream cannot overtake show-overlay
-    // and then get reset back to the arming state by the frontend.
+    // and then get reset back to the arming state by the frontend, and drop
+    // readiness from an earlier session that no longer owns the overlay.
     let handle = app_handle.clone();
     let _ = app_handle.run_on_main_thread(move || {
-        let _ = handle.emit_to("recording_overlay", "recording-ready", ());
+        if !owner_admitted(Some(owner)) {
+            return;
+        }
+        let _ = handle.emit_to("recording_overlay", "recording-ready", owner);
     });
 }
 
@@ -779,7 +785,7 @@ pub fn show_overlay_notice(app_handle: &AppHandle, notice: &Notice, owner: Optio
             &handle,
             OverlayShow {
                 state: state.to_string(),
-                sentence: None,
+                owner: None,
             },
         );
 
@@ -904,6 +910,23 @@ pub fn hide_recording_overlay(app_handle: &AppHandle) {
     let _ = app_handle.run_on_main_thread(move || hide_recording_overlay_on_main(&handle));
 }
 
+fn note_overlay_shown(generation: &AtomicU64) -> u64 {
+    generation.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+fn complete_delayed_hide_on_main(
+    generation: &AtomicU64,
+    scheduled_at: u64,
+    hide: impl FnOnce(),
+) -> bool {
+    if generation.load(Ordering::SeqCst) != scheduled_at {
+        log::debug!("Skipping stale overlay hide: a newer session is showing the overlay");
+        return false;
+    }
+    hide();
+    true
+}
+
 /// `OVERLAY_SESSION_LIVE` is written only here and where a show is applied,
 /// both on the main thread; `OVERLAY_SESSION_SHOWING` is set by the caller
 /// that shows or hides, so the latest request wins.
@@ -918,15 +941,18 @@ fn hide_recording_overlay_on_main(app_handle: &AppHandle) {
         // Emit event to trigger fade-out animation
         let _ = overlay_window.emit("hide-overlay", ());
         // Hide the window after a short delay to allow animation to complete,
-        // unless a newer session has shown the overlay again by then.
+        // unless a newer session has shown the overlay again by then. Checked
+        // on the main thread where shows run, so a show cannot slip in between
+        // the check and `hide()`.
+        let handle = app_handle.clone();
         let window_clone = overlay_window.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(300));
-            if OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst) != scheduled_at {
-                log::debug!("Skipping stale overlay hide: a newer session is showing the overlay");
-                return;
-            }
-            let _ = window_clone.hide();
+            let _ = handle.run_on_main_thread(move || {
+                complete_delayed_hide_on_main(&OVERLAY_SHOW_GENERATION, scheduled_at, || {
+                    let _ = window_clone.hide();
+                });
+            });
         });
     }
 }
@@ -991,6 +1017,56 @@ pub fn emit_levels(app_handle: &AppHandle, levels: &[f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_hide_checked_on_main_thread_never_hides_a_newer_show() {
+        // Case 1 (QA repro): A shows and schedules delayed hide, B's show runs
+        // on the main thread first, then A's delayed hide runs on the main thread.
+        let generation = AtomicU64::new(0);
+        let mut visible = false;
+
+        note_overlay_shown(&generation);
+        visible = true;
+        let scheduled_at = generation.load(Ordering::SeqCst);
+
+        note_overlay_shown(&generation);
+        visible = true;
+
+        assert!(!complete_delayed_hide_on_main(
+            &generation,
+            scheduled_at,
+            || visible = false
+        ));
+        assert!(visible);
+
+        // Case 2: A's delayed hide runs on the main thread before B's show.
+        let generation = AtomicU64::new(0);
+        let mut visible = false;
+
+        note_overlay_shown(&generation);
+        visible = true;
+        let scheduled_at = generation.load(Ordering::SeqCst);
+
+        assert!(complete_delayed_hide_on_main(
+            &generation,
+            scheduled_at,
+            || visible = false
+        ));
+        assert!(!visible);
+
+        note_overlay_shown(&generation);
+        visible = true;
+        assert!(visible);
+
+        // Case 3: No newer show runs, so delayed hide hides the window.
+        let scheduled_at = generation.load(Ordering::SeqCst);
+        assert!(complete_delayed_hide_on_main(
+            &generation,
+            scheduled_at,
+            || visible = false
+        ));
+        assert!(!visible);
+    }
 
     #[test]
     fn a_notice_keeps_the_size_of_its_session() {

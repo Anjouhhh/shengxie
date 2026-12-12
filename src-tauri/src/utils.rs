@@ -248,7 +248,7 @@ pub fn discard_queued_recording(
         // can't bring its overlay back.
         crate::actions::release_ui_owner();
         hide_recording_overlay(app);
-        set_tray_state(app, crate::tray::TrayIconState::Idle);
+        set_tray_state(app, crate::tray::TrayIconState::Idle, None);
     }
     restored
 }
@@ -275,7 +275,7 @@ pub fn cancel_all_dictation_work(app: &AppHandle) {
     // overlay belongs to none of them now, so a state one of them still had
     // queued can't bring it back.
     crate::actions::release_ui_owner();
-    set_tray_state(app, crate::tray::TrayIconState::Idle);
+    set_tray_state(app, crate::tray::TrayIconState::Idle, None);
     hide_recording_overlay(app);
 
     // Unload model if immediate unload is enabled. A recording started next

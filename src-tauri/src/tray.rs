@@ -120,6 +120,53 @@ struct TrayInner {
     desired_seq: u64,
 }
 
+impl TrayInner {
+    fn record_sync(
+        &mut self,
+        update: impl FnOnce(&mut Self) -> bool,
+    ) -> Option<(u64, TrayIconState)> {
+        if !update(self) {
+            return None;
+        }
+        self.next_seq += 1;
+        Some((self.next_seq, self.icon_state))
+    }
+
+    fn set_state(
+        &mut self,
+        state: TrayIconState,
+        owner: Option<crate::overlay::OverlayOwner>,
+        ui_session: u64,
+    ) -> bool {
+        if let Some(owner) = owner {
+            if !owner.is_current(ui_session) {
+                debug!(
+                    "Dropping stale tray state {:?} from session {} (sentence {:?})",
+                    state, owner.session, owner.sentence
+                );
+                return false;
+            }
+        }
+        self.icon_state = state;
+        true
+    }
+
+    fn commit_desired(&mut self, seq: u64, desired: TrayDesired) -> Option<bool> {
+        if seq < self.desired_seq {
+            trace!(
+                "tray sync: request {seq} superseded by {}",
+                self.desired_seq
+            );
+            return None;
+        }
+        self.desired = Some(desired);
+        self.desired_seq = seq;
+        // If an apply is already pending it will read the snapshot we just
+        // stored; otherwise schedule one.
+        Some(!std::mem::replace(&mut self.pending, true))
+    }
+}
+
 /// Tauri managed state owning the tray's desired/applied snapshots.
 pub struct TrayState(Mutex<TrayInner>);
 
@@ -238,8 +285,17 @@ pub fn get_icon_path(theme: AppTheme, state: TrayIconState, badge: bool) -> &'st
 }
 
 /// Sets the recording state shown by the tray (icon + Cancel/model menu).
-pub fn set_tray_state(app: &AppHandle, state: TrayIconState) {
-    sync_tray_with(app, |inner| inner.icon_state = state);
+/// When `owner` is `Some`, it is checked inside the tray state lock against the
+/// current UI session so a late `Idle` from an earlier sentence can never clear
+/// a newer sentence's `Recording`/`Transcribing` state.
+pub fn set_tray_state(
+    app: &AppHandle,
+    state: TrayIconState,
+    owner: Option<crate::overlay::OverlayOwner>,
+) {
+    sync_tray_with(app, |inner| {
+        inner.set_state(state, owner, crate::actions::ui_session())
+    });
 }
 
 /// Whether a dictation is recording, transcribing or delivering. Every start,
@@ -265,7 +321,10 @@ pub fn update_tray_menu(app: &AppHandle) {
 /// Rebuild the menu even if nothing it shows changed: clicking a check item
 /// toggles it natively, so re-picking the active one would leave it unchecked.
 pub fn rebuild_tray_menu(app: &AppHandle) {
-    sync_tray_with(app, |inner| inner.applied_menu = None);
+    sync_tray_with(app, |inner| {
+        inner.applied_menu = None;
+        true
+    });
 }
 
 /// Records the current desired tray state and schedules one apply on the main
@@ -276,21 +335,18 @@ pub fn rebuild_tray_menu(app: &AppHandle) {
 /// *calling* thread on purpose: the main-thread applier must not take manager
 /// locks that a worker may hold across slow work (see #1716).
 pub fn sync_tray(app: &AppHandle) {
-    sync_tray_with(app, |_| {});
+    sync_tray_with(app, |_| true);
 }
 
-fn sync_tray_with(app: &AppHandle, update: impl FnOnce(&mut TrayInner)) {
+fn sync_tray_with(app: &AppHandle, update: impl FnOnce(&mut TrayInner) -> bool) {
     let Some(state) = app.try_state::<TrayState>() else {
         return;
     };
 
     // Record intent and claim a sequence number in one critical section, so
     // sequence order == the order in which state changes were requested.
-    let (seq, icon_state) = {
-        let mut inner = state.lock();
-        update(&mut inner);
-        inner.next_seq += 1;
-        (inner.next_seq, inner.icon_state)
+    let Some((seq, icon_state)) = state.lock().record_sync(update) else {
+        return;
     };
 
     // Tray not built yet (early secure-input monitor callbacks). The intent
@@ -323,20 +379,10 @@ fn sync_tray_with(app: &AppHandle, update: impl FnOnce(&mut TrayInner)) {
         if let Some(image) = loaded_icon {
             inner.icons.insert(desired.icon_path, image);
         }
-        if seq < inner.desired_seq {
-            // A request triggered after this one already stored its snapshot
-            // (and scheduled an apply). Ours is stale; drop it.
-            trace!(
-                "tray sync: request {seq} superseded by {}",
-                inner.desired_seq
-            );
+        let Some(schedule) = inner.commit_desired(seq, desired) else {
             return;
-        }
-        inner.desired = Some(desired);
-        inner.desired_seq = seq;
-        // If an apply is already pending it will read the snapshot we just
-        // stored; otherwise schedule one.
-        !std::mem::replace(&mut inner.pending, true)
+        };
+        schedule
     };
 
     if schedule {
@@ -1122,5 +1168,88 @@ mod tests {
     #[test]
     fn idle_and_busy_menus_differ() {
         assert_ne!(inputs(false), inputs(true));
+    }
+
+    #[test]
+    fn stale_sentence_idle_never_clears_a_newer_recording_cancel_menu() {
+        use super::TrayState;
+        use crate::overlay::OverlayOwner;
+
+        let desired_for = |state: TrayIconState| TrayDesired {
+            icon_path: get_icon_path(AppTheme::Dark, state, false),
+            menu: inputs(state.is_busy()),
+        };
+
+        let owner_a = OverlayOwner {
+            session: 1,
+            sentence: Some(1),
+        };
+        let owner_b = OverlayOwner {
+            session: 2,
+            sentence: Some(2),
+        };
+
+        // Subcase 1 (QA repro): A passed an outer ownership check while ui_session == 1,
+        // then paused before entering set_tray_state(Idle). B starts (ui_session = 2)
+        // and sets Recording. A resumes and enters the tray lock: rejected in-lock.
+        let tray = TrayState::new();
+        let mut ui_session = 1;
+        let (seq_a_tx, _) = tray
+            .lock()
+            .record_sync(|inner| inner.set_state(TrayIconState::Transcribing, Some(owner_a), ui_session))
+            .expect("A owns UI");
+        tray.lock()
+            .commit_desired(seq_a_tx, desired_for(TrayIconState::Transcribing));
+
+        // B starts before A reaches set_tray_state(Idle).
+        ui_session = 2;
+        let (seq_b, state_b) = tray
+            .lock()
+            .record_sync(|inner| inner.set_state(TrayIconState::Recording, Some(owner_b), ui_session))
+            .expect("B owns UI");
+        assert_eq!(state_b, TrayIconState::Recording);
+        tray.lock()
+            .commit_desired(seq_b, desired_for(TrayIconState::Recording));
+
+        // A's late Idle arrives and is dropped inside the lock.
+        assert!(tray
+            .lock()
+            .record_sync(|inner| inner.set_state(TrayIconState::Idle, Some(owner_a), ui_session))
+            .is_none());
+
+        {
+            let inner = tray.lock();
+            assert_eq!(inner.icon_state, TrayIconState::Recording);
+            assert!(inner.desired.as_ref().is_some_and(|d| d.menu.busy));
+        }
+        assert_eq!(
+            crate::tray_i18n::get_tray_translations(Some("zh".into())).cancel,
+            "全部取消"
+        );
+
+        // Subcase 2: A entered record_sync(Idle) just before B updated ui_session = 2,
+        // then B entered record_sync(Recording) and committed desired_b before A
+        // reached commit_desired: A's smaller seq is superseded.
+        let tray = TrayState::new();
+        let (seq_a_idle, _) = tray
+            .lock()
+            .record_sync(|inner| inner.set_state(TrayIconState::Idle, Some(owner_a), 1))
+            .expect("A still owned UI before B");
+        let (seq_b_rec, _) = tray
+            .lock()
+            .record_sync(|inner| inner.set_state(TrayIconState::Recording, Some(owner_b), 2))
+            .expect("B owns UI");
+        assert!(seq_b_rec > seq_a_idle);
+        assert!(tray
+            .lock()
+            .commit_desired(seq_b_rec, desired_for(TrayIconState::Recording))
+            .is_some());
+        assert!(tray
+            .lock()
+            .commit_desired(seq_a_idle, desired_for(TrayIconState::Idle))
+            .is_none());
+        let inner = tray.lock();
+        assert_eq!(inner.icon_state, TrayIconState::Recording);
+        assert!(inner.desired.as_ref().is_some_and(|d| d.menu.busy));
     }
 }

@@ -1378,6 +1378,14 @@ notices: Notice[];
  * `None` when a notice was cleared.
  */
 raised: Notice | null }
+/**
+ * Who an overlay state belongs to: the recording session that produced it
+ * and that sentence's ticket, if it has one (the overlay's cancel button
+ * names it). Fixed by the producer when it decides to show a phase, and
+ * carried unchanged to the screen (RAK-16): nothing fills it in later from
+ * whatever sentence happens to be current.
+ */
+export type OverlayOwner = { session: number; sentence: number | null }
 export type OverlayPosition = "top" | "bottom"
 /**
  * Which recording overlay to display. `Minimal` and `Live` share one base
@@ -1500,7 +1508,7 @@ export type StreamPhase =
 /**
  * Emitted to switch the streaming overlay to a working spinner.
  */
-export type StreamPhaseEvent = { phase: StreamPhase; 
+export type StreamPhaseEvent = { owner: OverlayOwner; phase: StreamPhase; 
 /**
  * Present only when `phase` is `Working`.
  */
@@ -1510,7 +1518,7 @@ kind?: StreamWorkKind | null }
  * `committed` is the append-only, flicker-free prefix; `tentative` is the
  * volatile suffix the model may still rewrite.
  */
-export type StreamTextEvent = { committed: string; tentative: string }
+export type StreamTextEvent = { owner: OverlayOwner; committed: string; tentative: string }
 /**
  * Semantic kind of "working" phase, used to localize the spinner label.
  */
