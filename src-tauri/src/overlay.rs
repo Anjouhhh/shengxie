@@ -531,9 +531,7 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
 /// names it). Fixed by the producer when it decides to show a phase, and
 /// carried unchanged to the screen (RAK-16): nothing fills it in later from
 /// whatever sentence happens to be current.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type,
-)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
 pub struct OverlayOwner {
     pub session: u64,
     pub sentence: Option<u64>,
@@ -927,6 +925,21 @@ fn complete_delayed_hide_on_main(
     true
 }
 
+fn spawn_delayed_hide(
+    generation: &'static AtomicU64,
+    scheduled_at: u64,
+    delay: Duration,
+    run_on_main: impl FnOnce(Box<dyn FnOnce() + Send>) + Send + 'static,
+    hide_window: impl FnOnce() + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        std::thread::sleep(delay);
+        run_on_main(Box::new(move || {
+            complete_delayed_hide_on_main(generation, scheduled_at, hide_window);
+        }));
+    })
+}
+
 /// `OVERLAY_SESSION_LIVE` is written only here and where a show is applied,
 /// both on the main thread; `OVERLAY_SESSION_SHOWING` is set by the caller
 /// that shows or hides, so the latest request wins.
@@ -946,14 +959,17 @@ fn hide_recording_overlay_on_main(app_handle: &AppHandle) {
         // the check and `hide()`.
         let handle = app_handle.clone();
         let window_clone = overlay_window.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            let _ = handle.run_on_main_thread(move || {
-                complete_delayed_hide_on_main(&OVERLAY_SHOW_GENERATION, scheduled_at, || {
-                    let _ = window_clone.hide();
-                });
-            });
-        });
+        let _ = spawn_delayed_hide(
+            &OVERLAY_SHOW_GENERATION,
+            scheduled_at,
+            Duration::from_millis(300),
+            move |job| {
+                let _ = handle.run_on_main_thread(job);
+            },
+            move || {
+                let _ = window_clone.hide();
+            },
+        );
     }
 }
 
@@ -1020,52 +1036,84 @@ mod tests {
 
     #[test]
     fn delayed_hide_checked_on_main_thread_never_hides_a_newer_show() {
-        // Case 1 (QA repro): A shows and schedules delayed hide, B's show runs
-        // on the main thread first, then A's delayed hide runs on the main thread.
-        let generation = AtomicU64::new(0);
-        let mut visible = false;
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
 
-        note_overlay_shown(&generation);
-        visible = true;
-        let scheduled_at = generation.load(Ordering::SeqCst);
+        static TEST_GEN: AtomicU64 = AtomicU64::new(0);
 
-        note_overlay_shown(&generation);
-        visible = true;
+        let drain_main = |queue: &Arc<Mutex<VecDeque<Box<dyn FnOnce() + Send>>>>| {
+            while let Some(job) = queue.lock().unwrap().pop_front() {
+                job();
+            }
+        };
 
-        assert!(!complete_delayed_hide_on_main(
-            &generation,
+        // Case 1 (QA repro): A shows and spawns delayed hide; the timer thread
+        // queues the main-thread hide, then B's show runs on the main thread
+        // before A's queued hide executes.
+        TEST_GEN.store(0, Ordering::SeqCst);
+        let main_queue: Arc<Mutex<VecDeque<Box<dyn FnOnce() + Send>>>> =
+            Arc::new(Mutex::new(VecDeque::new()));
+        let visible = Arc::new(AtomicBool::new(false));
+
+        note_overlay_shown(&TEST_GEN);
+        visible.store(true, Ordering::SeqCst);
+        let scheduled_at = TEST_GEN.load(Ordering::SeqCst);
+
+        let queue_for_a = Arc::clone(&main_queue);
+        let vis_for_a = Arc::clone(&visible);
+        let handle_a = spawn_delayed_hide(
+            &TEST_GEN,
             scheduled_at,
-            || visible = false
-        ));
-        assert!(visible);
+            Duration::ZERO,
+            move |job| queue_for_a.lock().unwrap().push_back(job),
+            move || vis_for_a.store(false, Ordering::SeqCst),
+        );
+        handle_a.join().unwrap();
 
-        // Case 2: A's delayed hide runs on the main thread before B's show.
-        let generation = AtomicU64::new(0);
-        let mut visible = false;
+        // B's show runs on the main thread before A's queued hide drains.
+        note_overlay_shown(&TEST_GEN);
+        visible.store(true, Ordering::SeqCst);
+        drain_main(&main_queue);
+        assert!(visible.load(Ordering::SeqCst));
 
-        note_overlay_shown(&generation);
-        visible = true;
-        let scheduled_at = generation.load(Ordering::SeqCst);
+        // Case 2: A's queued hide drains on the main thread first, then B shows.
+        TEST_GEN.store(0, Ordering::SeqCst);
+        visible.store(false, Ordering::SeqCst);
+        note_overlay_shown(&TEST_GEN);
+        visible.store(true, Ordering::SeqCst);
+        let scheduled_at = TEST_GEN.load(Ordering::SeqCst);
 
-        assert!(complete_delayed_hide_on_main(
-            &generation,
+        let queue_for_a = Arc::clone(&main_queue);
+        let vis_for_a = Arc::clone(&visible);
+        let handle_a = spawn_delayed_hide(
+            &TEST_GEN,
             scheduled_at,
-            || visible = false
-        ));
-        assert!(!visible);
+            Duration::ZERO,
+            move |job| queue_for_a.lock().unwrap().push_back(job),
+            move || vis_for_a.store(false, Ordering::SeqCst),
+        );
+        handle_a.join().unwrap();
+        drain_main(&main_queue);
+        assert!(!visible.load(Ordering::SeqCst));
 
-        note_overlay_shown(&generation);
-        visible = true;
-        assert!(visible);
+        note_overlay_shown(&TEST_GEN);
+        visible.store(true, Ordering::SeqCst);
+        assert!(visible.load(Ordering::SeqCst));
 
-        // Case 3: No newer show runs, so delayed hide hides the window.
-        let scheduled_at = generation.load(Ordering::SeqCst);
-        assert!(complete_delayed_hide_on_main(
-            &generation,
+        // Case 3: No newer show runs, so A's delayed hide hides the window.
+        let scheduled_at = TEST_GEN.load(Ordering::SeqCst);
+        let queue_for_a = Arc::clone(&main_queue);
+        let vis_for_a = Arc::clone(&visible);
+        let handle_a = spawn_delayed_hide(
+            &TEST_GEN,
             scheduled_at,
-            || visible = false
-        ));
-        assert!(!visible);
+            Duration::ZERO,
+            move |job| queue_for_a.lock().unwrap().push_back(job),
+            move || vis_for_a.store(false, Ordering::SeqCst),
+        );
+        handle_a.join().unwrap();
+        drain_main(&main_queue);
+        assert!(!visible.load(Ordering::SeqCst));
     }
 
     #[test]

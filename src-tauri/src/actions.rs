@@ -1328,11 +1328,7 @@ impl ShortcutAction for TranscribeAction {
                                             }
                                             (false, None) => {}
                                         }
-                                        set_tray_state(
-                                            &ah_clone,
-                                            TrayIconState::Idle,
-                                            Some(owner),
-                                        );
+                                        set_tray_state(&ah_clone, TrayIconState::Idle, Some(owner));
                                         emit_transcription_complete(
                                             &ah_clone,
                                             outcome,

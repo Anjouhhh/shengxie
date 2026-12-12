@@ -1174,6 +1174,8 @@ mod tests {
     fn stale_sentence_idle_never_clears_a_newer_recording_cancel_menu() {
         use super::TrayState;
         use crate::overlay::OverlayOwner;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Barrier;
 
         let desired_for = |state: TrayIconState| TrayDesired {
             icon_path: get_icon_path(AppTheme::Dark, state, false),
@@ -1189,33 +1191,62 @@ mod tests {
             sentence: Some(2),
         };
 
-        // Subcase 1 (QA repro): A passed an outer ownership check while ui_session == 1,
-        // then paused before entering set_tray_state(Idle). B starts (ui_session = 2)
-        // and sets Recording. A resumes and enters the tray lock: rejected in-lock.
+        // Subcase 1 (QA repro with two threads & barriers): Thread A passes the
+        // pre-lock ownership check while ui_session == 1, pauses before entering
+        // set_tray_state(Idle), Thread B starts (ui_session = 2) and sets
+        // Recording, then Thread A resumes and enters the tray lock: rejected in-lock.
         let tray = TrayState::new();
-        let mut ui_session = 1;
+        let ui_session = AtomicU64::new(1);
         let (seq_a_tx, _) = tray
             .lock()
-            .record_sync(|inner| inner.set_state(TrayIconState::Transcribing, Some(owner_a), ui_session))
+            .record_sync(|inner| {
+                inner.set_state(
+                    TrayIconState::Transcribing,
+                    Some(owner_a),
+                    ui_session.load(Ordering::SeqCst),
+                )
+            })
             .expect("A owns UI");
         tray.lock()
             .commit_desired(seq_a_tx, desired_for(TrayIconState::Transcribing));
 
-        // B starts before A reaches set_tray_state(Idle).
-        ui_session = 2;
-        let (seq_b, state_b) = tray
-            .lock()
-            .record_sync(|inner| inner.set_state(TrayIconState::Recording, Some(owner_b), ui_session))
-            .expect("B owns UI");
-        assert_eq!(state_b, TrayIconState::Recording);
-        tray.lock()
-            .commit_desired(seq_b, desired_for(TrayIconState::Recording));
+        let after_outer_check = Barrier::new(2);
+        let after_b_recording = Barrier::new(2);
 
-        // A's late Idle arrives and is dropped inside the lock.
-        assert!(tray
-            .lock()
-            .record_sync(|inner| inner.set_state(TrayIconState::Idle, Some(owner_a), ui_session))
-            .is_none());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                assert_eq!(ui_session.load(Ordering::SeqCst), owner_a.session);
+                after_outer_check.wait();
+                after_b_recording.wait();
+                let sync = tray.lock().record_sync(|inner| {
+                    inner.set_state(
+                        TrayIconState::Idle,
+                        Some(owner_a),
+                        ui_session.load(Ordering::SeqCst),
+                    )
+                });
+                assert!(sync.is_none());
+            });
+
+            scope.spawn(|| {
+                after_outer_check.wait();
+                ui_session.store(owner_b.session, Ordering::SeqCst);
+                let (seq_b, state_b) = tray
+                    .lock()
+                    .record_sync(|inner| {
+                        inner.set_state(
+                            TrayIconState::Recording,
+                            Some(owner_b),
+                            ui_session.load(Ordering::SeqCst),
+                        )
+                    })
+                    .expect("B owns UI");
+                assert_eq!(state_b, TrayIconState::Recording);
+                tray.lock()
+                    .commit_desired(seq_b, desired_for(TrayIconState::Recording));
+                after_b_recording.wait();
+            });
+        });
 
         {
             let inner = tray.lock();
